@@ -37,6 +37,9 @@ The script plans every read; you just fire them in parallel and hand back the fi
    (`topics` is 2 or 3 chips; `user_type` is exactly one allowed type). Then re-run the same `build` command so the card uses your picks. If `ai.json` is missing or invalid, the card keeps the old lexicon fallback (often a poor fit outside crypto/NFTs). `stats.json` records `topics_source` as `ai` or `lexicon`.
 6. Look at the PNG before sending it (no overlap or cut-off text, avatar loaded).
 7. Reply in chat with the PNG plus a few short lines. Full: exact counts. Tiered: posts and impressions are estimates (~, replies sampled), streaks and best post are exact; topics and type are your picks (or the lexicon fallback). Offer, don't do: a caption, or an exact full count for a heavy poster (~1 read per 25 posts, often half the daily limit).
+8. Sharing: X's create_posts draft holds text only, so a call with media.media_ids is refused and nothing is drafted. Don't try. Send the PNG in chat plus an `https://x.com/intent/post?text=<url-encoded caption>` link, and tell them to open it, attach the saved PNG in X, and post. Say it up front.
+
+Timing: tell them at the start that it takes a few minutes (about 3 for a light poster; a heavy poster's first run can take 5 or more, and re-runs are faster from the cache).
 
 Re-runs: run `probe` again with the same `--out`; only the stretch since the last run is fetched (plus day checks). Delete the folder to start over.
 
