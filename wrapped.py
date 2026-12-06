@@ -40,6 +40,7 @@ A product/brand token is a non-generic word that appears in at least 6% of origi
 posts, or a $ticker in at least 3%. Generic verbs, pronouns and social filler are excluded.
 """
 import argparse, base64, collections, datetime as dt, glob, html, io, json, math, os, re, shutil, statistics, subprocess, sys, urllib.request
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 UTC = dt.timezone.utc
@@ -367,60 +368,77 @@ def avatar_data(url):
     except Exception as e:
         print("avatar fetch failed:", e, file=sys.stderr); return None
 
+# Mockup colour samples (y, x, hex), as fractions of the card.
+# A 10×6 irregular grid Tut sampled from his reference mockup.
+MESH_SAMPLES = [
+    (0.04, 0.00, "212234"), (0.04, 0.20, "101116"), (0.04, 0.40, "090b17"), (0.04, 0.60, "09173a"), (0.04, 0.80, "013c98"), (0.04, 0.97, "0164e3"),
+    (0.12, 0.00, "151821"), (0.12, 0.40, "060c1c"), (0.12, 0.60, "00276c"), (0.12, 0.80, "0159d7"), (0.12, 0.97, "317cfc"),
+    (0.20, 0.00, "0f121b"), (0.20, 0.20, "090b17"), (0.20, 0.40, "051435"), (0.20, 0.60, "0142b6"), (0.20, 0.80, "2578fc"), (0.20, 0.97, "a55ffd"),
+    (0.30, 0.00, "060c1a"), (0.30, 0.20, "101420"), (0.30, 0.40, "142867"), (0.30, 0.60, "2e4fdc"), (0.30, 0.80, "af55ea"), (0.30, 0.97, "fd44df"),
+    (0.45, 0.00, "021d4a"), (0.45, 0.40, "202ba1"), (0.45, 0.80, "d324af"), (0.45, 0.97, "f90893"),
+    (0.60, 0.00, "005edc"), (0.60, 0.40, "f55dd4"), (0.60, 0.80, "fd2da9"), (0.60, 0.97, "fc2a83"),
+    (0.75, 0.00, "806afd"), (0.75, 0.20, "b13cc8"), (0.75, 0.40, "af1f8e"), (0.75, 0.60, "d12174"), (0.75, 0.80, "fc526c"), (0.75, 0.97, "fe5502"),
+    (0.84, 0.00, "f876fc"), (0.84, 0.20, "a51fa2"), (0.84, 0.40, "43115a"), (0.84, 0.60, "920d4e"), (0.84, 0.80, "f32730"), (0.84, 0.97, "fc6e00"),
+    (0.90, 0.00, "fb80fc"), (0.90, 0.20, "dc25b5"), (0.90, 0.40, "870f79"), (0.90, 0.60, "e71763"), (0.90, 0.80, "fe501d"), (0.90, 0.97, "fd7601"),
+    (0.96, 0.00, "fd6bfc"), (0.96, 0.20, "e71ab3"), (0.96, 0.40, "de0b96"), (0.96, 0.60, "fc303c"), (0.96, 0.80, "fc6200"), (0.96, 0.97, "fc7300"),
+]
+MESH_SIZE = (1048, 1588)  # card box at 16px inset on 1080×1620
+MESH_BLUR = 80
+MESH_ASSET = "gradient.png"
+
+def _hex_rgb(h):
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+def build_gradient_image(w=None, h=None, blur=None):
+    """Bilinear-interpolate MESH_SAMPLES over the card, then Gaussian-blur."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    from collections import defaultdict
+    w = w or MESH_SIZE[0]; h = h or MESH_SIZE[1]; blur = MESH_BLUR if blur is None else blur
+    rows = defaultdict(list)
+    for y, x, hx in MESH_SAMPLES:
+        rows[y].append((x, np.array(_hex_rgb(hx), dtype=np.float64)))
+    xs_pix = np.linspace(0, 1, w)
+    def row_at(y):
+        pts = sorted(rows[y], key=lambda t: t[0])
+        xp = np.array([p[0] for p in pts] + [1.0])
+        cols = np.stack([p[1] for p in pts] + [pts[-1][1]])
+        out = np.zeros((w, 3))
+        for c in range(3):
+            out[:, c] = np.interp(xs_pix, xp, cols[:, c])
+        return out
+    ys = [0.0, 0.04, 0.12, 0.20, 0.30, 0.45, 0.60, 0.75, 0.84, 0.90, 0.96, 1.0]
+    def src(y):
+        return row_at(0.04 if y == 0.0 else 0.96 if y == 1.0 else y)
+    row_imgs = np.stack([src(y) for y in ys])
+    ys_arr = np.array(ys)
+    ys_pix = np.linspace(0, 1, h)
+    arr = np.empty((h, w, 3), dtype=np.float64)
+    for c in range(3):
+        arr[:, :, c] = np.vstack([np.interp(ys_pix, ys_arr, row_imgs[:, x, c]) for x in range(w)]).T
+    im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+    if blur:
+        im = im.filter(ImageFilter.GaussianBlur(radius=blur))
+    return im
+
 def make_mesh_data():
-    """Vivid mesh over a hot-magenta base. Blue and orange are lerped in
-    their corners so they stay true; the centre stays #ff2fb3–#e0309c.
-    Dark navy never shares a region with orange, so no brown/maroon."""
+    """Load the baked card gradient, or build it from MESH_SAMPLES."""
     try:
-        import numpy as np
         from PIL import Image
     except ImportError:
         return None
-    w, h = 1080, 1620
-    img = np.zeros((h, w, 3), dtype=np.float32)
-    img[:] = (255, 47, 179)  # #ff2fb3
-
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-
-    def falloff(cx, cy, rx, ry, power=1.15):
-        d = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
-        m = np.clip(1.0 - d, 0, 1)
-        return m ** power
-
-    def toward(cx, cy, rx, ry, color, strength, power=1.15):
-        m = (falloff(cx, cy, rx, ry, power) * strength)[:, :, None]
-        img[:] = img * (1 - m) + np.array(color, dtype=np.float32) * m
-
-    # Centre + right, ~35–75% of height: stay hot magenta (already the base).
-    toward(700, 860, 820, 500, (255, 47, 179), 0.55, 1.05)   # #ff2fb3
-    toward(640, 780, 600, 380, (224, 48, 156), 0.35, 1.1)    # #e0309c
-
-    # Electric blue #1e6bff — top-right and down the left edge, not the centre
-    toward(1120, 120, 500, 420, (30, 107, 255), 1.0, 1.05)
-    toward(980, 40, 360, 280, (30, 107, 255), 0.85, 1.1)
-    toward(-40, 880, 400, 560, (30, 107, 255), 0.95, 1.05)
-    toward(20, 1000, 260, 380, (30, 107, 255), 0.55, 1.15)
-
-    # Bright pink bottom-left #ff4fd8
-    toward(0, 1620, 560, 500, (255, 79, 216), 0.95, 1.05)
-    toward(160, 1520, 320, 320, (255, 110, 230), 0.45, 1.15)
-
-    # Orange #ff7a1a — tight bottom-right only (no overlap with navy)
-    toward(1160, 1720, 520, 460, (255, 122, 26), 1.0, 1.15)
-    toward(1040, 1600, 300, 260, (255, 150, 50), 0.50, 1.2)
-
-    # Navy along the top, near-black only in the TL corner
-    toward(600, -80, 860, 300, (8, 16, 64), 0.95, 1.15)
-    toward(-50, -90, 380, 360, (0, 0, 0), 1.0, 1.08)
-    toward(30, 10, 220, 200, (0, 0, 8), 0.80, 1.15)
-
-    # Small darker purple pocket, lower middle, left of the orange
-    toward(360, 1200, 240, 170, (72, 20, 120), 0.40, 1.35)
-
-    np.clip(img, 0, 255, out=img)
-    rgb = Image.fromarray(img.astype(np.uint8), "RGB")
-    buf = io.BytesIO(); rgb.save(buf, format="PNG", optimize=True)
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    path = Path(__file__).resolve().parent / MESH_ASSET
+    if path.is_file():
+        data = path.read_bytes()
+    else:
+        im = build_gradient_image()
+        buf = io.BytesIO(); im.save(buf, format="PNG", optimize=True)
+        data = buf.getvalue()
+        try:
+            path.write_bytes(data)
+        except OSError:
+            pass
+    return "data:image/png;base64," + base64.b64encode(data).decode()
 
 def snippet(text, n=130):
     t = re.sub(r"\s+", " ", URL_RE.sub("", html.unescape(text or ""))).strip()
@@ -442,7 +460,7 @@ CARD = r"""<!doctype html><meta charset="utf-8"><style>
 html,body{width:1080px;height:1620px;overflow:hidden;background:#000}
 body{font-family:Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#fff;-webkit-font-smoothing:antialiased}
 .page{width:1080px;height:1620px;background:#000;position:relative}
-.card{position:absolute;inset:16px;border-radius:56px;overflow:hidden;background-color:#ff2fb3;background-size:cover;background-position:center;background-image:
+.card{position:absolute;inset:16px;border-radius:56px;overflow:hidden;background-color:#ff2fb3;background-size:100% 100%;background-position:center;background-image:
   radial-gradient(ellipse 55% 42% at 0% 0%, #000 0%, transparent 58%),
   radial-gradient(ellipse 90% 32% at 50% 0%, #0a1040 0%, transparent 70%),
   radial-gradient(ellipse 50% 45% at 100% 8%, #1e6bff 0%, transparent 62%),
