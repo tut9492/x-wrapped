@@ -368,51 +368,57 @@ def avatar_data(url):
         print("avatar fetch failed:", e, file=sys.stderr); return None
 
 def make_mesh_data():
-    """Vivid mesh: black TL, navy top, electric blue (upper right + mid-left),
-    hot magenta centre, pink glow BL, orange BR, navy pocket lower-middle."""
+    """Vivid mesh over a hot-magenta base. Blue and orange are lerped in
+    their corners so they stay true; the centre stays #ff2fb3–#e0309c.
+    Dark navy never shares a region with orange, so no brown/maroon."""
     try:
-        from PIL import Image, ImageFilter, ImageDraw, ImageEnhance
+        import numpy as np
+        from PIL import Image
     except ImportError:
         return None
     w, h = 1080, 1620
-    base = Image.new("RGB", (w, h), (220, 30, 130))
-    def blob(cx, cy, rx, ry, color, alpha, blur=0.55):
-        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(layer)
-        d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=color + (alpha,))
-        return layer.filter(ImageFilter.GaussianBlur(radius=int(min(rx, ry) * blur)))
-    parts = [
-        blob(540, 640, 860, 760, (255, 30, 160), 255, 0.58),   # hot magenta centre
-        blob(500, 560, 680, 600, (255, 60, 185), 210, 0.52),
-        blob(1080, 280, 620, 700, (0, 120, 255), 230, 0.5),    # electric blue, upper right
-        blob(980, 180, 420, 480, (40, 160, 255), 200, 0.5),
-        blob(-40, 820, 520, 700, (0, 100, 255), 220, 0.5),     # electric blue, mid-left
-        blob(40, 900, 360, 500, (30, 140, 255), 160, 0.5),
-        blob(540, -80, 900, 420, (8, 16, 70), 230, 0.55),      # navy/indigo along the top
-        blob(300, -40, 600, 300, (12, 22, 80), 180, 0.5),
-        blob(-60, -80, 420, 400, (0, 0, 0), 250, 0.5),         # near-black TL corner
-        blob(40, 40, 260, 240, (0, 0, 8), 200, 0.5),
-        blob(500, 1160, 520, 380, (36, 14, 88), 180, 0.6),     # navy pocket, lower middle
-        blob(40, 1580, 620, 620, (255, 50, 190), 240, 0.5),    # bright pink, bottom-left
-        blob(160, 1500, 400, 400, (255, 80, 210), 180, 0.5),
-        blob(1120, 1680, 820, 780, (255, 70, 20), 250, 0.5),   # orange, bottom-right
-        blob(980, 1520, 500, 480, (255, 110, 30), 200, 0.5),
-    ]
-    out = base.convert("RGBA")
-    for p in parts:
-        out = Image.alpha_composite(out, p)
-    rgb = out.convert("RGB")
-    rgb = ImageEnhance.Color(rgb).enhance(1.25)
-    rgb = ImageEnhance.Contrast(rgb).enhance(1.08)
-    import random
-    pix = rgb.load()
-    rng = random.Random(6)
-    for i in range(0, w, 2):
-        for j in range(0, h, 2):
-            g = rng.randint(-6, 6)
-            r, g0, b = pix[i, j]
-            pix[i, j] = (max(0, min(255, r + g)), max(0, min(255, g0 + g)), max(0, min(255, b + g)))
-    rgb = rgb.filter(ImageFilter.GaussianBlur(radius=0.5))
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    img[:] = (255, 47, 179)  # #ff2fb3
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    def falloff(cx, cy, rx, ry, power=1.15):
+        d = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+        m = np.clip(1.0 - d, 0, 1)
+        return m ** power
+
+    def toward(cx, cy, rx, ry, color, strength, power=1.15):
+        m = (falloff(cx, cy, rx, ry, power) * strength)[:, :, None]
+        img[:] = img * (1 - m) + np.array(color, dtype=np.float32) * m
+
+    # Centre + right, ~35–75% of height: stay hot magenta (already the base).
+    toward(700, 860, 820, 500, (255, 47, 179), 0.55, 1.05)   # #ff2fb3
+    toward(640, 780, 600, 380, (224, 48, 156), 0.35, 1.1)    # #e0309c
+
+    # Electric blue #1e6bff — top-right and down the left edge, not the centre
+    toward(1120, 120, 500, 420, (30, 107, 255), 1.0, 1.05)
+    toward(980, 40, 360, 280, (30, 107, 255), 0.85, 1.1)
+    toward(-40, 880, 400, 560, (30, 107, 255), 0.95, 1.05)
+    toward(20, 1000, 260, 380, (30, 107, 255), 0.55, 1.15)
+
+    # Bright pink bottom-left #ff4fd8
+    toward(0, 1620, 560, 500, (255, 79, 216), 0.95, 1.05)
+    toward(160, 1520, 320, 320, (255, 110, 230), 0.45, 1.15)
+
+    # Orange #ff7a1a — tight bottom-right only (no overlap with navy)
+    toward(1160, 1720, 520, 460, (255, 122, 26), 1.0, 1.15)
+    toward(1040, 1600, 300, 260, (255, 150, 50), 0.50, 1.2)
+
+    # Navy along the top, near-black only in the TL corner
+    toward(600, -80, 860, 300, (8, 16, 64), 0.95, 1.15)
+    toward(-50, -90, 380, 360, (0, 0, 0), 1.0, 1.08)
+    toward(30, 10, 220, 200, (0, 0, 8), 0.80, 1.15)
+
+    # Small darker purple pocket, lower middle, left of the orange
+    toward(360, 1200, 240, 170, (72, 20, 120), 0.40, 1.35)
+
+    np.clip(img, 0, 255, out=img)
+    rgb = Image.fromarray(img.astype(np.uint8), "RGB")
     buf = io.BytesIO(); rgb.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
@@ -436,16 +442,15 @@ CARD = r"""<!doctype html><meta charset="utf-8"><style>
 html,body{width:1080px;height:1620px;overflow:hidden;background:#000}
 body{font-family:Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#fff;-webkit-font-smoothing:antialiased}
 .page{width:1080px;height:1620px;background:#000;position:relative}
-.card{position:absolute;inset:16px;border-radius:56px;overflow:hidden;background-color:#c2187a;background-size:cover;background-position:center;background-image:
-  radial-gradient(ellipse 70% 50% at 0% 0%, #000 0%, transparent 55%),
-  radial-gradient(ellipse 90% 40% at 50% 0%, #0a1048 0%, transparent 70%),
-  radial-gradient(ellipse 55% 55% at 100% 12%, #0090ff 0%, transparent 60%),
-  radial-gradient(ellipse 50% 50% at 0% 52%, #0070ff 0%, transparent 60%),
-  radial-gradient(ellipse 80% 70% at 48% 45%, #ff2d9e 0%, transparent 58%),
-  radial-gradient(ellipse 60% 50% at 8% 100%, #ff4ec4 0%, transparent 60%),
-  radial-gradient(ellipse 70% 55% at 100% 100%, #ff4e14 0%, transparent 58%),
-  radial-gradient(ellipse 50% 35% at 48% 72%, #2a1058 0%, transparent 70%)}
-.card[style]{/* mesh data-uri overrides the CSS fallback */}
+.card{position:absolute;inset:16px;border-radius:56px;overflow:hidden;background-color:#ff2fb3;background-size:cover;background-position:center;background-image:
+  radial-gradient(ellipse 55% 42% at 0% 0%, #000 0%, transparent 58%),
+  radial-gradient(ellipse 90% 32% at 50% 0%, #0a1040 0%, transparent 70%),
+  radial-gradient(ellipse 50% 45% at 100% 8%, #1e6bff 0%, transparent 62%),
+  radial-gradient(ellipse 42% 50% at 0% 54%, #1e6bff 0%, transparent 62%),
+  radial-gradient(ellipse 85% 55% at 60% 52%, #ff2fb3 0%, #e0309c 40%, transparent 70%),
+  radial-gradient(ellipse 50% 42% at 5% 100%, #ff4fd8 0%, transparent 62%),
+  radial-gradient(ellipse 48% 40% at 100% 100%, #ff7a1a 0%, transparent 58%),
+  radial-gradient(ellipse 28% 18% at 36% 72%, #481478 0%, transparent 70%)}
 .ui{position:absolute;inset:0;padding:48px 48px 36px;display:flex;flex-direction:column}
 .header{display:flex;align-items:center;gap:32px}
 .av{width:220px;height:220px;border-radius:50%;object-fit:cover;background:#111;border:10px solid #fff;box-shadow:0 10px 30px rgba(0,0,0,.25);flex-shrink:0}
@@ -471,7 +476,7 @@ body{font-family:Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#ff
 .mets em{font-style:normal;font-weight:400;color:#fff;opacity:.8;margin-right:7px}
 .mets strong{font-weight:800}
 .note{margin-top:14px;font-weight:400;font-size:20px;color:#fff;line-height:1.35;opacity:.85}
-.foot{margin-top:auto;padding-top:22px;font-size:18px;font-weight:400;color:#fff;letter-spacing:.01em;display:flex;justify-content:space-between;align-items:baseline}
+.foot{margin-top:auto;padding-top:22px;font-size:40px;font-weight:400;color:#fff;letter-spacing:.01em;display:flex;justify-content:flex-end;align-items:baseline}
 .foot .credit strong{font-weight:800}
 </style>
 <div class="page"><div class="card" style="__MESH_STYLE__">
@@ -487,7 +492,7 @@ body{font-family:Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#ff
     <div class="tile"><div class="k">Topics</div><div class="topics">__TOPICS__</div></div>
     __BEST__
   </div>
-  <div class="foot"><span>__NOTE__</span><span class="credit">by <strong>tut™</strong> and Grok Bot</span></div>
+  <div class="foot"><span class="credit">by <strong>tut™</strong> and Grok Bot</span></div>
 </div></div></div>
 """
 
@@ -551,7 +556,7 @@ def render(a, st, prof):
          .replace("__TYPE_SIZE__", str(type_size))
          .replace("__IMPRESSIONS__", imp_s).replace("__POSTS__", posts_s)
          .replace("__STREAKS__", streaks).replace("__TOPICS__", topics)
-         .replace("__BEST__", best).replace("__NOTE__", html.escape(note)))
+         .replace("__BEST__", best))
     hp = os.path.join(a.out, "card.html"); open(hp, "w").write(h)
     png = a.png or os.path.join(a.out, f'{st["handle"]}-x-wrapped-{st["year"]}.png')
     chrome = a.chrome or next((c for c in ("google-chrome", "chromium", "chromium-browser", "chrome") if shutil.which(c)), None)

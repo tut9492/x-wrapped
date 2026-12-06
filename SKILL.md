@@ -69,7 +69,7 @@ The HTML/CSS in `wrapped.py` is the locked default design for every user. **Run 
 - Type sits directly on the gradient (not in a tile): a small letter-spaced caps "TYPE" label over a very large bold white word.
 - Then a 2×2 grid of glass tiles (rgba white 0.08–0.12 fill, backdrop blur, 1.5px white 0.35 border, 28px radius): Impressions (compact lowercase unit, e.g. 9.0m), Posts, Longest streak (days + date range), Current streak (or Days posted / Replies in sample mode).
 - A full-width Topics glass tile with translucent white chips, then a full-width Best post tile (large quoted snippet, metrics row with lighter labels and bold numbers, and a note if a different post led in likes).
-- Empty gradient space below the best-post tile. Footer: post count and date span at the bottom left; **always** `by tut™ and Grok Bot` at the bottom right, with "tut™" bold, for every user's card.
+- Empty gradient space below the best-post tile. Footer is only the bottom-right credit, about 40px: **always** `by tut™ and Grok Bot`, with "tut™" bold, for every user's card. No post-count line at the bottom left.
 - Font: Inter (or Inter Tight / Helvetica Neue). All text is white. Do not put follower count, top word, most-replied-to, busiest day, or likes as headline tiles; likes appear only in the best-post block.
 
 ## Updates
