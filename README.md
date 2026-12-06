@@ -24,7 +24,7 @@ python3 wrapped.py build HANDLE --mode full ...   # exact numbers
 - **full**: exact impressions, posts, longest and current streaks, and the true best post by impressions. Costs roughly one read per 25 posts. Use for light posters.
 - Both modes also derive **topics** (top 2–3 keyword themes) and **type** (Art, Founder, Educator, Reply Guy, Smart, or Creator) from the same reproducible rules in `wrapped.py`.
 
-X limits reads to 30 a minute and 1,000 a day; don't loop retries. Output: `stats.json`, `card.html`, `<handle>-x-wrapped-<year>.png`.
+X limits reads to 30 a minute and 1,000 a day; don't loop retries. Output: `stats.json`, `card.html`, `<handle>-x-wrapped-<year>.png` (1080×1620). The card design in `wrapped.py` is fixed; the footer always reads “by tut™ and Grok Bot”.
 
 ## License
 MIT

@@ -136,12 +136,20 @@ def tokens(text):
         out.append(w)
     return out
 
-def compact(n):
+def compact(n, lower=False):
     n = float(n)
-    if n >= 1e6: v, s = n / 1e6, "M"
-    elif n >= 1e3: v, s = n / 1e3, "K"
+    if n >= 1e6: v, suf = n / 1e6, "M"
+    elif n >= 1e3: v, suf = n / 1e3, "K"
     else: return f"{n:,.0f}"
-    return (f"{v:.2f}" if v < 10 else f"{v:.1f}" if v < 100 else f"{v:.0f}").rstrip("0").rstrip(".") + s
+    txt = (f"{v:.2f}" if v < 10 else f"{v:.1f}" if v < 100 else f"{v:.0f}").rstrip("0").rstrip(".") + suf
+    return txt.lower() if lower else txt
+
+def compact_imp(n):
+    """Card impressions value: one decimal + lowercase unit, e.g. 9.0m."""
+    n = float(n)
+    if n >= 1e6: return f"{n/1e6:.1f}m"
+    if n >= 1e3: return f"{n/1e3:.1f}k"
+    return f"{n:,.0f}"
 
 def fmt_date(d):
     return f"{d.strftime('%b')} {d.day}"
@@ -360,44 +368,51 @@ def avatar_data(url):
         print("avatar fetch failed:", e, file=sys.stderr); return None
 
 def make_mesh_data():
-    """Soft Apple-gift-card mesh: black (TL) → royal blue → magenta → red-orange (BR)."""
+    """Vivid mesh: black TL, navy top, electric blue (upper right + mid-left),
+    hot magenta centre, pink glow BL, orange BR, navy pocket lower-middle."""
     try:
-        from PIL import Image, ImageFilter, ImageDraw
+        from PIL import Image, ImageFilter, ImageDraw, ImageEnhance
     except ImportError:
         return None
     w, h = 1080, 1620
-    base = Image.new("RGB", (w, h), (2, 2, 8))
-    def blob(cx, cy, rx, ry, color, alpha):
+    base = Image.new("RGB", (w, h), (220, 30, 130))
+    def blob(cx, cy, rx, ry, color, alpha, blur=0.55):
         layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
         d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=color + (alpha,))
-        return layer.filter(ImageFilter.GaussianBlur(radius=int(min(rx, ry) * 0.55)))
-    # order: mid tones first, black corner last so it stays deep
+        return layer.filter(ImageFilter.GaussianBlur(radius=int(min(rx, ry) * blur)))
     parts = [
-        blob(540, 640, 860, 780, (18, 48, 230), 250),      # royal blue centre
-        blob(420, 420, 620, 560, (30, 80, 255), 190),      # lighter royal
-        blob(160, 860, 480, 520, (30, 20, 140), 100),      # deep indigo, quieter
-        blob(940, 1080, 760, 780, (255, 28, 145), 210),    # hot pink / magenta
-        blob(760, 1260, 500, 520, (255, 40, 90), 150),     # pink-red bridge
-        blob(1100, 1640, 940, 980, (255, 62, 22), 240),    # red-orange BR
-        blob(1000, 1500, 540, 500, (255, 95, 18), 170),    # orange edge
-        blob(-40, -80, 860, 800, (0, 0, 0), 250),          # deep black TL
-        blob(60, 160, 540, 500, (0, 0, 0), 200),
+        blob(540, 640, 860, 760, (255, 30, 160), 255, 0.58),   # hot magenta centre
+        blob(500, 560, 680, 600, (255, 60, 185), 210, 0.52),
+        blob(1080, 280, 620, 700, (0, 120, 255), 230, 0.5),    # electric blue, upper right
+        blob(980, 180, 420, 480, (40, 160, 255), 200, 0.5),
+        blob(-40, 820, 520, 700, (0, 100, 255), 220, 0.5),     # electric blue, mid-left
+        blob(40, 900, 360, 500, (30, 140, 255), 160, 0.5),
+        blob(540, -80, 900, 420, (8, 16, 70), 230, 0.55),      # navy/indigo along the top
+        blob(300, -40, 600, 300, (12, 22, 80), 180, 0.5),
+        blob(-60, -80, 420, 400, (0, 0, 0), 250, 0.5),         # near-black TL corner
+        blob(40, 40, 260, 240, (0, 0, 8), 200, 0.5),
+        blob(500, 1160, 520, 380, (36, 14, 88), 180, 0.6),     # navy pocket, lower middle
+        blob(40, 1580, 620, 620, (255, 50, 190), 240, 0.5),    # bright pink, bottom-left
+        blob(160, 1500, 400, 400, (255, 80, 210), 180, 0.5),
+        blob(1120, 1680, 820, 780, (255, 70, 20), 250, 0.5),   # orange, bottom-right
+        blob(980, 1520, 500, 480, (255, 110, 30), 200, 0.5),
     ]
     out = base.convert("RGBA")
     for p in parts:
         out = Image.alpha_composite(out, p)
     rgb = out.convert("RGB")
-    # very light grain so it doesn't look like flat CSS
+    rgb = ImageEnhance.Color(rgb).enhance(1.25)
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.08)
     import random
     pix = rgb.load()
     rng = random.Random(6)
     for i in range(0, w, 2):
         for j in range(0, h, 2):
-            g = rng.randint(-8, 8)
+            g = rng.randint(-6, 6)
             r, g0, b = pix[i, j]
             pix[i, j] = (max(0, min(255, r + g)), max(0, min(255, g0 + g)), max(0, min(255, b + g)))
-    rgb = rgb.filter(ImageFilter.GaussianBlur(radius=0.6))
+    rgb = rgb.filter(ImageFilter.GaussianBlur(radius=0.5))
     buf = io.BytesIO(); rgb.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
@@ -419,46 +434,51 @@ def snippet(text, n=130):
 CARD = r"""<!doctype html><meta charset="utf-8"><style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:1080px;height:1620px;overflow:hidden;background:#000}
-body{font-family:Geist,Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#fff}
+body{font-family:Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;color:#fff;-webkit-font-smoothing:antialiased}
 .page{width:1080px;height:1620px;background:#000;position:relative}
-.card{position:absolute;inset:36px;border-radius:56px;overflow:hidden;background:#050510}
-.mesh{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
-.mesh.css{background:
-  radial-gradient(ellipse 90% 80% at 0% 0%, #000 0%, transparent 58%),
-  radial-gradient(ellipse 80% 70% at 42% 40%, #1c3cff 0%, transparent 62%),
-  radial-gradient(ellipse 90% 80% at 88% 62%, #ff2d92 0%, transparent 60%),
-  radial-gradient(ellipse 100% 85% at 100% 100%, #ff3d16 0%, #ff5a1a 38%, transparent 70%),
-  #090616}
-.ui{position:absolute;inset:0;padding:52px 52px 40px;display:flex;flex-direction:column}
-.header{display:flex;align-items:center;gap:22px}
-.av{width:108px;height:108px;border-radius:50%;object-fit:cover;background:#111;border:3px solid rgba(255,255,255,.85);box-shadow:0 8px 30px rgba(0,0,0,.4)}
-.av.fallback{display:flex;align-items:center;justify-content:center;font-weight:700;font-size:48px}
-.id{flex:1;min-width:0}
-.name{font-weight:650;font-size:42px;letter-spacing:-.03em;line-height:1.05}
-.handle{font-weight:500;font-size:24px;color:rgba(255,255,255,.72);margin-top:4px}
-.yr{align-self:flex-start;margin-top:6px;font-weight:600;font-size:15px;letter-spacing:.14em;text-transform:uppercase;color:rgba(255,255,255,.7);border:1px solid rgba(255,255,255,.22);padding:8px 14px;border-radius:999px;background:rgba(0,0,0,.25)}
-.tiles{margin-top:28px;display:flex;flex-direction:column;gap:16px;flex:1}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.tile{background:rgba(8,8,16,.42);border:1px solid rgba(255,255,255,.14);border-radius:28px;padding:22px 26px 20px;backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 10px 30px rgba(0,0,0,.18)}
-.tile.hero{padding:26px 30px 24px}
-.k{font-weight:600;font-size:15px;letter-spacing:.16em;text-transform:uppercase;color:rgba(255,255,255,.62)}
-.v{font-weight:650;font-size:64px;letter-spacing:-.04em;line-height:1.05;margin-top:6px}
-.tile.hero .v{font-size:92px;letter-spacing:-.045em;margin-top:4px}
-.sub{font-weight:500;font-size:22px;color:rgba(255,255,255,.75);margin-top:6px;letter-spacing:-.01em}
-.topics{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
-.chip{font-weight:600;font-size:26px;letter-spacing:-.02em;padding:10px 18px;border-radius:999px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18)}
-.best .snip{font-weight:500;font-size:28px;line-height:1.28;letter-spacing:-.02em;margin-top:12px;max-height:3.9em;overflow:hidden}
-.mets{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:16px;font-weight:600;font-size:20px;color:rgba(255,255,255,.88);letter-spacing:-.01em}
+.card{position:absolute;inset:16px;border-radius:56px;overflow:hidden;background-color:#c2187a;background-size:cover;background-position:center;background-image:
+  radial-gradient(ellipse 70% 50% at 0% 0%, #000 0%, transparent 55%),
+  radial-gradient(ellipse 90% 40% at 50% 0%, #0a1048 0%, transparent 70%),
+  radial-gradient(ellipse 55% 55% at 100% 12%, #0090ff 0%, transparent 60%),
+  radial-gradient(ellipse 50% 50% at 0% 52%, #0070ff 0%, transparent 60%),
+  radial-gradient(ellipse 80% 70% at 48% 45%, #ff2d9e 0%, transparent 58%),
+  radial-gradient(ellipse 60% 50% at 8% 100%, #ff4ec4 0%, transparent 60%),
+  radial-gradient(ellipse 70% 55% at 100% 100%, #ff4e14 0%, transparent 58%),
+  radial-gradient(ellipse 50% 35% at 48% 72%, #2a1058 0%, transparent 70%)}
+.card[style]{/* mesh data-uri overrides the CSS fallback */}
+.ui{position:absolute;inset:0;padding:48px 48px 36px;display:flex;flex-direction:column}
+.header{display:flex;align-items:center;gap:32px}
+.av{width:220px;height:220px;border-radius:50%;object-fit:cover;background:#111;border:10px solid #fff;box-shadow:0 10px 30px rgba(0,0,0,.25);flex-shrink:0}
+.av.fallback{display:flex;align-items:center;justify-content:center;font-weight:800;font-size:96px}
+.id{flex:1;min-width:0;padding-top:8px}
+.name{font-weight:800;font-size:__NAME_SIZE__px;letter-spacing:-.045em;line-height:.95;color:#fff}
+.handle{font-weight:400;font-size:44px;color:#fff;margin-top:8px;letter-spacing:-.02em;line-height:1}
+.yr{margin-left:auto;align-self:flex-start;margin-top:10px;font-weight:700;font-size:18px;letter-spacing:.16em;text-transform:uppercase;color:#fff;border:2px solid #fff;padding:12px 20px;border-radius:999px;background:rgba(0,0,0,.28);white-space:nowrap}
+.typeblock{margin-top:42px}
+.typeblock .k{font-weight:700;font-size:20px;letter-spacing:.2em;text-transform:uppercase;color:#fff}
+.typeblock .v{font-weight:800;font-size:__TYPE_SIZE__px;letter-spacing:-.045em;line-height:.9;color:#fff;margin-top:2px}
+.tiles{margin-top:28px;display:flex;flex-direction:column;gap:18px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.tile{background:rgba(255,255,255,.10);border:1.5px solid rgba(255,255,255,.35);border-radius:28px;padding:22px 26px 20px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.k{font-weight:700;font-size:16px;letter-spacing:.16em;text-transform:uppercase;color:#fff}
+.v{font-weight:800;font-size:72px;letter-spacing:-.04em;line-height:1.02;margin-top:6px;color:#fff}
+.sub{font-weight:500;font-size:26px;color:#fff;margin-top:6px;letter-spacing:-.01em}
+.topics{display:flex;flex-wrap:wrap;gap:12px;margin-top:14px}
+.chip{font-weight:600;font-size:28px;letter-spacing:-.02em;padding:10px 20px;border-radius:999px;background:rgba(255,255,255,.14);border:1.5px solid rgba(255,255,255,.4);color:#fff}
+.best .snip{font-weight:500;font-size:40px;line-height:1.25;letter-spacing:-.025em;margin-top:14px;color:#fff}
+.mets{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:18px;font-size:22px;color:#fff;letter-spacing:-.01em}
 .mets span{white-space:nowrap}
-.mets em{font-style:normal;color:rgba(255,255,255,.55);font-weight:550;margin-right:6px}
-.note{margin-top:12px;font-weight:500;font-size:18px;color:rgba(255,255,255,.62);line-height:1.35}
-.foot{margin-top:auto;padding-top:18px;font-size:16px;font-weight:500;color:rgba(255,255,255,.5);letter-spacing:.02em;display:flex;justify-content:space-between}
+.mets em{font-style:normal;font-weight:400;color:#fff;opacity:.8;margin-right:7px}
+.mets strong{font-weight:800}
+.note{margin-top:14px;font-weight:400;font-size:20px;color:#fff;line-height:1.35;opacity:.85}
+.foot{margin-top:auto;padding-top:22px;font-size:18px;font-weight:400;color:#fff;letter-spacing:.01em;display:flex;justify-content:space-between;align-items:baseline}
+.foot .credit strong{font-weight:800}
 </style>
-<div class="page"><div class="card">__MESH__
+<div class="page"><div class="card" style="__MESH_STYLE__">
 <div class="ui">
   <div class="header">__AVATAR__<div class="id"><div class="name">__NAME__</div><div class="handle">@__HANDLE__</div></div><div class="yr">X Wrapped __YEAR__</div></div>
+  <div class="typeblock"><div class="k">Type</div><div class="v">__TYPE__</div></div>
   <div class="tiles">
-    <div class="tile hero"><div class="k">Type</div><div class="v">__TYPE__</div></div>
     <div class="row">
       <div class="tile"><div class="k">Impressions</div><div class="v">__IMPRESSIONS__</div></div>
       <div class="tile"><div class="k">Posts</div><div class="v">__POSTS__</div></div>
@@ -467,7 +487,7 @@ body{font-family:Geist,Inter,"Inter Tight","Helvetica Neue",Arial,sans-serif;col
     <div class="tile"><div class="k">Topics</div><div class="topics">__TOPICS__</div></div>
     __BEST__
   </div>
-  <div class="foot"><span>__NOTE__</span><span>made with Grok Bot</span></div>
+  <div class="foot"><span>__NOTE__</span><span class="credit">by <strong>tut™</strong> and Grok Bot</span></div>
 </div></div></div>
 """
 
@@ -477,7 +497,7 @@ def render(a, st, prof):
     avatar = f'<img class="av" src="{av}" alt="">' if av else f'<div class="av fallback">{html.escape(name[:1].upper())}</div>'
     full = st.get("mode") == "full"
     if full:
-        imp_s = f'{st["impressions"]:,}'
+        imp_s = compact_imp(st["impressions"])
         posts_s = f'{st["posts"]:,}'
         sk = st["streaks"]
         ls = fmt_date(dt.date.fromisoformat(sk["start"])) + " – " + fmt_date(dt.date.fromisoformat(sk["end"])) if sk.get("start") else ""
@@ -492,7 +512,7 @@ def render(a, st, prof):
         a0, a1 = (dt.date.fromisoformat(x) for x in st["span"])
         note = f'{st["posts"]:,} posts · {fmt_date(a0)} – {fmt_date(a1)}, {a1.year}'
     else:
-        imp_s = "~" + compact(st["impressions"]["estimate"])
+        imp_s = "~" + compact_imp(st["impressions"]["estimate"])
         posts_s = "~" + compact(st["posts"]["estimate"])
         share = round(st["active_days"]["share"] * 100)
         streaks = (f'<div class="row"><div class="tile"><div class="k">Days posted</div>'
@@ -507,7 +527,7 @@ def render(a, st, prof):
         mets = [("Impressions", f'{bp["impressions"]:,}'), ("Likes", f'{bp["likes"]:,}'),
                 ("Reposts", f'{bp["reposts"]:,}'), ("Replies", f'{bp["replies"]:,}'),
                 ("Quotes", f'{bp["quotes"]:,}')]
-        mets_h = "".join(f'<span><em>{l}</em>{v}</span>' for l, v in mets)
+        mets_h = "".join(f'<span><em>{l}</em><strong>{v}</strong></span>' for l, v in mets)
         other = st.get("best_liked_post")
         extra = ""
         if other:
@@ -519,11 +539,16 @@ def render(a, st, prof):
                 f'<div class="snip">&ldquo;{html.escape(snip)}&rdquo;</div>'
                 f'<div class="mets">{mets_h}</div>{extra}</div>')
     mesh = make_mesh_data()
-    mesh_h = f'<img class="mesh" src="{mesh}" alt="">' if mesh else '<div class="mesh css"></div>'
-    h = (CARD.replace("__MESH__", mesh_h).replace("__YEAR__", str(st["year"]))
+    mesh_style = f"background-image:url('{mesh}')" if mesh else ""
+    name_size = 110 if len(name) <= 8 else 84 if len(name) <= 14 else 64
+    typ = st["user_type"]
+    type_size = 140 if " " not in typ else 112
+    h = (CARD.replace("__MESH_STYLE__", mesh_style).replace("__YEAR__", str(st["year"]))
          .replace("__AVATAR__", avatar).replace("__NAME__", html.escape(name))
+         .replace("__NAME_SIZE__", str(name_size))
          .replace("__HANDLE__", html.escape(st["handle"]))
-         .replace("__TYPE__", html.escape(st["user_type"]))
+         .replace("__TYPE__", html.escape(typ))
+         .replace("__TYPE_SIZE__", str(type_size))
          .replace("__IMPRESSIONS__", imp_s).replace("__POSTS__", posts_s)
          .replace("__STREAKS__", streaks).replace("__TOPICS__", topics)
          .replace("__BEST__", best).replace("__NOTE__", html.escape(note)))

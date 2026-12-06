@@ -14,6 +14,7 @@ Goal: someone tags @bot on X with "show me my X wrapped" (Grok Bot forwards the 
 
 ## Rules
 - Use only Grok Bot's built-in public X reads (the `x` tools). Never ask for or use a token, never call api.x.com yourself.
+- Never redesign the card or generate a replacement image. The template in wrapped.py is fixed.
 - Never invent a number. Everything on the card is computed from the data you pulled, and anything estimated carries a "~". No follower or view "ranks": X gives no data for them.
 - Posting the card to X is a separate step. Only do it if the owner asks, through the normal create_posts draft card.
 - Limits: 30 X reads a minute and 1,000 a day. A sample run costs about 100-200 reads; a full run costs about 1 read per 25 posts plus 1 per empty day. Stay under 25 calls in any minute and never retry in a loop. If a call hits the per-minute limit, wait for the reset it names.
@@ -35,7 +36,7 @@ Goal: someone tags @bot on X with "show me my X wrapped" (Grok Bot forwards the 
 ## What each number is
 | Card item | How it is computed | Exact? |
 |---|---|---|
-| Impressions | sum of `impression_count` (full) or mean per sampled day × days elapsed (sample). X may report 0 for very old posts | full: exact from returned fields; sample: ~ |
+| Impressions | sum of `impression_count` (full) or mean per sampled day × days elapsed (sample). Shown compact on the card (e.g. 9.0m). X may report 0 for very old posts | full: exact from returned fields; sample: ~ |
 | Posts | count of all posts in the span, including replies and reposts-as-posts (full), or the same estimate as above (sample) | full: exact; sample: ~ |
 | Longest streak | longest run of consecutive local-timezone days with at least one post, with start and end dates | full only |
 | Current streak | consecutive posting days ending today (0 if they have not posted today) | full only |
@@ -59,10 +60,17 @@ These are implemented in `wrapped.py` (`topics_and_type`). Percentages are of or
 
 A heavy-reply founder still comes out Founder, because Founder is checked before Reply Guy.
 
-## Design
-1080×1620 (2:3 portrait). Black page, with a rounded card on it. The card is a soft Apple-gift-card-style mesh gradient: deep black in the top-left, royal blue in the middle, hot pink/magenta, then red-orange in the bottom-right. No heart shape, no dollar-amount artwork, no other site's branding.
+## Design (locked — do not change)
+The HTML/CSS in `wrapped.py` is the locked default design for every user. **Run `wrapped.py` and send the PNG it writes.** Do not redesign the card, do not restyle it, do not hand-edit the HTML, and do not use image generation (or any other model) to draw a new card. If something looks off, fix data or re-run the script; do not invent a new layout.
 
-Top left: round profile photo, display name and @handle, plus a small "X Wrapped 2026" label. Below that, frosted dark glassy tiles in white modern sans (Geist / Inter): a large hero Type tile, then Impressions, Posts, Longest streak / Current streak (or Days posted in sample mode), Topics as chips, and a wider Best post tile with the snippet and metrics. Small "made with Grok Bot" footer. Do not put follower count, top word, most-replied-to, busiest day, or likes as headline tiles; likes appear only in the best-post block.
+1080×1620 (2:3 portrait). Thin black page border around a rounded card. Vivid saturated mesh gradient: near-black in the top-left, deep navy/indigo along the top, electric blue on the upper right and mid-left edge, hot magenta/pink in the centre, a bright pink glow in the bottom-left, orange/red-orange in the bottom-right, and a darker purple/navy pocket in the lower middle. No heart, no dollar-amount artwork, no other site's branding, no dark wash over the gradient.
+
+- Header: large round pfp (about 220px) with a thick white ring, huge bold display name, @handle in a large lighter weight, and a top-right outlined pill "X WRAPPED 2026" (2px white border, letter-spaced, translucent dark fill).
+- Type sits directly on the gradient (not in a tile): a small letter-spaced caps "TYPE" label over a very large bold white word.
+- Then a 2×2 grid of glass tiles (rgba white 0.08–0.12 fill, backdrop blur, 1.5px white 0.35 border, 28px radius): Impressions (compact lowercase unit, e.g. 9.0m), Posts, Longest streak (days + date range), Current streak (or Days posted / Replies in sample mode).
+- A full-width Topics glass tile with translucent white chips, then a full-width Best post tile (large quoted snippet, metrics row with lighter labels and bold numbers, and a note if a different post led in likes).
+- Empty gradient space below the best-post tile. Footer: post count and date span at the bottom left; **always** `by tut™ and Grok Bot` at the bottom right, with "tut™" bold, for every user's card.
+- Font: Inter (or Inter Tight / Helvetica Neue). All text is white. Do not put follower count, top word, most-replied-to, busiest day, or likes as headline tiles; likes appear only in the best-post block.
 
 ## Updates
 The generator lives at https://github.com/tut9492/x-wrapped. `git pull` before each run to pick up fixes.
