@@ -10,19 +10,22 @@ A shareable "My 2026 on X, wrapped" card (1080x1620 PNG) for any X account, buil
 Your bot needs the skill installed first; without it the tag does nothing special.
 
 ## Manual use
-Needs python3 (stdlib only) and google-chrome or chromium. The script never talks to X: you save `search_posts_all` results (`from:HANDLE`, one window per day, fields `created_at,public_metrics,text,referenced_tweets,entities,in_reply_to_user_id`) to a folder, plus the profile JSON from `get_users_by_username` (include `profile_image_url,public_metrics,name`).
+Needs python3 (stdlib; Pillow optional) and google-chrome or chromium. The script never talks to X: it plans the reads, you run them with Grok Bot's `x` tools (or any client that returns the same JSON), and it ingests the saved results.
 
 ```
-python3 wrapped.py plan  HANDLE --year 2026 --tz America/Toronto --out runs/HANDLE            # sample mode: ~48 day windows
-python3 wrapped.py build HANDLE --raw runs/HANDLE/raw --profile runs/HANDLE/profile.json --year 2026 --tz America/Toronto --out runs/HANDLE
-
-python3 wrapped.py plan  HANDLE --mode full ...   # one window per day; page each until an empty page
-python3 wrapped.py build HANDLE --mode full ...   # exact numbers
+python3 wrapped.py probe  HANDLE --profile profile.json --recent recent.txt --year 2026 --tz America/Toronto --out runs/HANDLE
+python3 wrapped.py next   HANDLE --out runs/HANDLE --calls runs/HANDLE/calls.json   # up to 28 search_posts_all calls
+#   ...run all of them in parallel, saving each result to a file...
+python3 wrapped.py ingest HANDLE result1.txt result2.txt ... --out runs/HANDLE      # paths in call order, 'none' for errors
+#   repeat next/ingest until ingest prints "done": true
+python3 wrapped.py build  HANDLE --cache runs/HANDLE --profile profile.json --out runs/HANDLE
 ```
 
-- **sample** (default): estimates impressions and posts from sampled days, marked `~`. About 100-200 reads. Use for heavy posters. Streaks are omitted (a true streak needs every day).
-- **full**: exact impressions, posts, longest and current streaks, and the true best post by impressions. Costs roughly one read per 25 posts. Use for light posters.
-- Both modes also derive **topics** (top 2–3 keyword themes) and **type** (Art, Founder, Educator, Reply Guy, Smart, or Creator) from the same reproducible rules in `wrapped.py`.
+- `probe` picks the strategy: **full** (every post, exact) under ~5,000 posts a year, **tiered** above that (originals exact, replies sampled on two days a month, exact streaks from one read per day without an original).
+- Big windows split to 28 parallel reads per batch; cost is about posts/25 plus one confirm read per window. `runs/HANDLE/cache.json` is a per-handle cache, so a re-run only reads new days.
+- Benchmarks (Dec 2026): a light account (~400 posts/yr) took 63 reads / ~3 min (the old day-by-day method needed ~340 reads); a heavy account (~11k posts/yr) took ~146 reads / ~6 min tiered (posts −12%, impressions −0.2%, streaks and best post exact) vs 508 reads / 25 min before.
+- The legacy `plan` / `build --raw` (sample and day-by-day full) commands still work.
+- Topics and type come from the reproducible rules in `wrapped.py`.
 
 X limits reads to 30 a minute and 1,000 a day; don't loop retries. Output: `stats.json`, `card.html`, `<handle>-x-wrapped-<year>.png` (1080×1620). The card design in `wrapped.py` is fixed; the footer always reads “by tut™ and Grok Bot”.
 

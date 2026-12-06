@@ -5,6 +5,13 @@ Works for any X handle. It never talks to X itself: Grok Bot's built-in X reads 
 tools) fetch the data, this script plans which days to sample and turns the saved results
 into numbers and a 1080x1620 PNG card.
 
+Fast path (recommended): probe -> next/ingest loop -> build --cache
+  wrapped.py probe  HANDLE --profile PROFILE.json --recent RECENT_PAGE.txt --out DIR [--strategy auto|full|tiered]
+  wrapped.py next   HANDLE --out DIR --calls DIR/calls.json      (up to 28 parallel search_posts_all calls)
+  wrapped.py ingest HANDLE RESULT1 RESULT2 ... --out DIR         (paths in call order, 'none' for errors)
+  wrapped.py build  HANDLE --cache DIR --profile PROFILE.json --out DIR
+
+Legacy:
   wrapped.py plan  HANDLE [--year 2026] [--tz America/Toronto] [--days 48] [--start YYYY-MM-DD] [--end YYYY-MM-DD] --out DIR
       Writes DIR/plan.json: one 1-day search window per sampled day (weekdays balanced).
       --mode full writes one window per day of the span.
@@ -62,7 +69,7 @@ BRAND_STOP = STOP | set("""live time want first everyone team right need space t
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "build"])
+    ap.add_argument("cmd", choices=["probe", "next", "ingest", "plan", "build"])
     ap.add_argument("handle")
     ap.add_argument("--mode", choices=["sample", "full"], default="sample",
                     help="sample (default): estimate from sampled days; full: exact numbers from every post in --raw")
@@ -74,6 +81,14 @@ def parse_args():
     ap.add_argument("--out", default=".")
     ap.add_argument("--chrome")
     ap.add_argument("--png", help="explicit PNG output path")
+    ap.add_argument("--recent", help="probe: saved result of one search_posts_all for from:HANDLE with no time window")
+    ap.add_argument("--strategy", choices=["auto", "full", "tiered"], default="auto")
+    ap.add_argument("--sample-days", type=int, default=24, help="tiered: reply sample days (two per month)")
+    ap.add_argument("--max", type=int, default=28, help="next: reads per parallel batch (<= 28)")
+    ap.add_argument("--calls", help="next: write the batch of calls to this JSON file")
+    ap.add_argument("--cache", help="build: per-handle cache dir made by probe/ingest")
+    ap.add_argument("--errors", type=int, default=0, help="ingest: calls that errored (still cost a read)")
+    ap.add_argument("files", nargs="*", help="ingest: result files in the same order as the last batch")
     return ap.parse_args()
 
 def span(a, tz):
@@ -206,7 +221,7 @@ def brand_display(brand):
     b = brand.lstrip("$")
     return b.upper() if len(b) <= 6 else b.capitalize()
 
-def topics_and_type(posts):
+def topics_and_type(posts, reply_share=None):
     orig = [p for p in posts if not is_reply(p)]
     n_all, n_orig = max(1, len(posts)), max(1, len(orig))
     theme_ids = []
@@ -243,7 +258,8 @@ def topics_and_type(posts):
     teach_share = sum(1 for p in orig if TEACH_RE.search(full_text(p))) / n_orig
     long_share = sum(1 for p in orig if len(full_text(p)) >= 200) / n_orig
     trade_share = sum(1 for p in orig if TRADE_RE.search(full_text(p))) / n_orig
-    reply_share = sum(1 for p in posts if is_reply(p)) / max(1, len(posts))
+    if reply_share is None:
+        reply_share = sum(1 for p in posts if is_reply(p)) / max(1, len(posts))
     why = {
         "art_share_orig": art_share, "ship_share_orig": ship_share, "teach_share_orig": teach_share,
         "long_share_orig": long_share, "trade_share_orig": trade_share, "reply_share": reply_share,
@@ -518,10 +534,11 @@ def render(a, st, prof):
     u = prof["data"]; name = u.get("name") or st["handle"]
     av = avatar_data(u.get("profile_image_url"))
     avatar = f'<img class="av" src="{av}" alt="">' if av else f'<div class="av fallback">{html.escape(name[:1].upper())}</div>'
-    full = st.get("mode") == "full"
+    full = st.get("mode") in ("full", "tiered")
     if full:
-        imp_s = compact_imp(st["impressions"])
-        posts_s = f'{st["posts"]:,}'
+        est = "~" if st.get("mode") == "tiered" else ""
+        imp_s = est + compact_imp(st["impressions"])
+        posts_s = est + f'{st["posts"]:,}'
         sk = st["streaks"]
         ls = fmt_date(dt.date.fromisoformat(sk["start"])) + " – " + fmt_date(dt.date.fromisoformat(sk["end"])) if sk.get("start") else ""
         if sk["current_days"] and sk.get("current_start"):
@@ -586,8 +603,326 @@ def render(a, st, prof):
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return png
 
+# ---------------------------------------------------------------------------
+# Fast collector: probe -> (next -> parallel reads -> ingest)* -> build --cache
+# ---------------------------------------------------------------------------
+# X gives at most 25 posts per read, 30 reads/min, 1000/day. get_users_posts is no
+# better (also clamped to 25, and the timeline only reaches the ~3,200 newest posts),
+# so everything goes through search_posts_all.
+#
+# Paging trick: no next_token. Each window is [start, end) and after a page we move the
+# window's end down to 1s after the oldest post seen, so the rest of the window is
+# just a smaller window. That makes it safe (a short page means the window is empty, no
+# spurious tokens) and splittable: whenever fewer than --max windows are live, the
+# window with the most posts left (estimated from its last page's density) is cut in
+# half, so every batch is a full set of parallel reads. Reads ~= posts/25 + a few.
+#
+# Strategies (picked by `probe`):
+#   full    every post, exact. Used when the estimated posts for the span <= 5,000.
+#   tiered  originals + reposts exact (from:h -is:reply), replies estimated from two
+#           whole sampled days per month, exact streaks via one read on each day that had no
+#           original. Best post, topics and type come from the exact originals.
+FIELDS = ["created_at", "public_metrics", "text", "referenced_tweets", "in_reply_to_user_id", "note_tweet"]
+FULL_LIMIT = 5000
+PAGE = 25
+SHORT_TAIL = 6 * 3600
+
+def iso(t):
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def pts(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+def read_result(path):
+    """Parse a saved tool result. Follows 'Full text:' stubs. None = error / rate limited."""
+    try: t = open(path, encoding="utf-8", errors="replace").read()
+    except Exception: return None
+    m = re.search(r"Full text: (\S+?\.txt)", t)
+    if m and os.path.exists(m.group(1)):
+        t = open(m.group(1), encoding="utf-8", errors="replace").read()
+    i = t.find('{"')
+    if i < 0: return None
+    try: j, _ = json.JSONDecoder(strict=False).raw_decode(t[i:])
+    except Exception: return None
+    if not isinstance(j, dict) or ("data" not in j and "meta" not in j): return None
+    return j
+
+def trim(p):
+    keep = {k: p[k] for k in ("id", "created_at", "text", "public_metrics", "referenced_tweets", "in_reply_to_user_id", "note_tweet") if k in p}
+    return keep
+
+def cache_path(d): return os.path.join(d, "cache.json")
+def load_cache(d): return json.load(open(cache_path(d)))
+def save_cache(d, c):
+    tmp = cache_path(d) + ".tmp"; json.dump(c, open(tmp, "w")); os.replace(tmp, cache_path(d))
+
+def day_bounds(d, tz):
+    s = dt.datetime(d.year, d.month, d.day, tzinfo=tz); nd = d + dt.timedelta(days=1)
+    return s.astimezone(UTC), dt.datetime(nd.year, nd.month, nd.day, tzinfo=tz).astimezone(UTC)
+
+def _iv(a): return [pts(a[0]), pts(a[1])]
+
+def _merge(ivs):
+    out = []
+    for s, e in sorted(ivs):
+        if out and s <= out[-1][1]: out[-1][1] = max(out[-1][1], e)
+        else: out.append([s, e])
+    return out
+
+def _minus(targets, covered):
+    """Parts of the target intervals not covered yet."""
+    cov = _merge(covered); out = []
+    for s, e in targets:
+        cur = s
+        for cs, ce in cov:
+            if ce <= cur or cs >= e: continue
+            if cs > cur: out.append([cur, cs])
+            cur = max(cur, ce)
+        if cur < e: out.append([cur, e])
+    return out
+
+QUERIES = {"all": "from:{h}", "orig": "from:{h} -is:reply", "reply": "from:{h} is:reply", "day": "from:{h}"}
+
+def _density(c, kind):
+    """Posts per second for a kind, measured on what is covered so far (prior from probe)."""
+    cov = _merge([_iv(x) for x in c["covered"].get(kind, [])])
+    secs = sum((e - s).total_seconds() for s, e in cov)
+    prior = c["est_posts"] / max(1.0, (pts(c["covered_to"]) - pts(c["covered_from"])).total_seconds())
+    prior *= {"orig": 0.3, "reply": 0.8}.get(kind, 1.0)
+    if secs < 86400: return prior
+    n = 0
+    for p in c["posts"].values():
+        if p.get("_q") == kind:
+            t = pts(p["created_at"])
+            if any(s <= t < e for s, e in cov): n += 1
+    return max(n / secs, 1e-7)
+
+def _open_windows(c, kind):
+    targets = [_iv(x) for x in c["targets"].get(kind, [])]
+    return _minus(targets, [_iv(x) for x in c["covered"].get(kind, [])])
+
+def _maybe_daychecks(c):
+    if c["strategy"] != "tiered" or not c.get("daychecks_pending"): return
+    if _open_windows(c, "orig"): return
+    tz = ZoneInfo(c["tz"]); start, end = (dt.date.fromisoformat(x) for x in c["span"])
+    have = {post_day(p, tz) for p in c["posts"].values()}
+    lim = pts(c["covered_to"])
+    for i in range((end - start).days + 1):
+        d = start + dt.timedelta(days=i)
+        if d in have or str(d) in c["daychecks"]: continue
+        s, e = day_bounds(d, tz); e = min(e, lim)
+        if e > s: c["targets"].setdefault("day", []).append([iso(s), iso(e)])
+    c["daychecks_pending"] = False
+
+def collect_probe(a):
+    """Create or extend the per-handle cache from the profile + one recent page."""
+    tz = ZoneInfo(a.tz); start, end = span(a, tz); h = a.handle.lstrip("@")
+    os.makedirs(a.out, exist_ok=True)
+    prof = json.load(open(a.profile)); u = prof.get("data", prof)
+    rec = read_result(a.recent) if a.recent else None
+    now = dt.datetime.now(UTC)
+    start_utc, _ = day_bounds(start, tz); _, end_utc = day_bounds(end, tz); end_utc = min(end_utc, now)
+    data = [p for p in ((rec or {}).get("data") or []) if "created_at" in p]
+    if os.path.exists(cache_path(a.out)):          # re-run: only the new stretch is open
+        c = load_cache(a.out); old = pts(c["covered_to"])
+        if end_utc > old:
+            k = "all" if c["strategy"] == "full" else "orig"
+            c["targets"][k].append([iso(old), iso(end_utc)])
+            if c["strategy"] == "tiered": c["daychecks_pending"] = True
+            c["span"][1] = str(end); c["covered_to"] = iso(end_utc)
+        c["pending"] = []; c["t0"] = iso(now); c["batches"] = []; c["reads"] = 0
+        save_cache(a.out, c)
+        print(json.dumps({"strategy": c["strategy"], "cached_posts": len(c["posts"]),
+                          "open": {k: len(_open_windows(c, k)) for k in c["targets"]}}))
+        return
+    created = pts(u["created_at"]) if u.get("created_at") else now - dt.timedelta(days=3650)
+    life_rate = (u.get("public_metrics") or {}).get("tweet_count", 0) / max(1.0, (now - created).days)
+    recent_rate = 0.0
+    if data:
+        oldest = min(pts(p["created_at"]) for p in data)
+        recent_rate = len(data) / max(1 / 24, (now - oldest).total_seconds() / 86400)
+    days = max(1.0, (end_utc - start_utc).total_seconds() / 86400)
+    est = max(life_rate, recent_rate) * days
+    strategy = a.strategy if a.strategy != "auto" else ("full" if est <= FULL_LIMIT else "tiered")
+    c = {"handle": h, "tz": a.tz, "year": a.year, "span": [str(start), str(end)], "strategy": strategy,
+         "est_posts": round(est), "life_rate": round(life_rate, 2), "recent_rate": round(recent_rate, 2),
+         "covered_from": iso(start_utc), "covered_to": iso(end_utc), "targets": {}, "covered": {},
+         "posts": {}, "daychecks": {}, "daychecks_pending": strategy == "tiered",
+         "reads": 1 + (1 if rec else 0), "batches": [], "pending": [], "t0": iso(now)}
+    if strategy == "full":
+        c["targets"]["all"] = [[iso(start_utc), iso(end_utc)]]
+        if data:
+            for p in data: c["posts"][p["id"]] = dict(trim(p), _q="all")
+            lo = min(pts(p["created_at"]) for p in data)
+            # a short page is not proof of the end (X pages short), so only [oldest, now) is done
+            c["covered"]["all"] = [[iso(max(start_utc, lo)), iso(end_utc)]]
+    else:
+        c["targets"]["orig"] = [[iso(start_utc), iso(end_utc)]]
+        d0, d1 = start, end
+        months = sorted({(d0 + dt.timedelta(i)).replace(day=1) for i in range((d1 - d0).days + 1)})
+        picks = []
+        for k, m in enumerate(months):
+            for base in (4, 18):   # two whole days a month, rotating weekday
+                d = m + dt.timedelta(days=base + (k * 3) % 7)
+                if d0 <= d < d1: picks.append(d)
+        c["targets"]["reply"] = [[iso(s), iso(e)] for s, e in (day_bounds(d, tz) for d in picks[:a.sample_days])]
+        for p in data:
+            q = "reply" if is_reply(p) else "orig"
+            c["posts"][p["id"]] = dict(trim(p), _q=q)
+    save_cache(a.out, c)
+    print(json.dumps({k: c[k] for k in ("strategy", "est_posts", "life_rate", "recent_rate", "span")}))
+
+def collect_next(a):
+    c = load_cache(a.out); _maybe_daychecks(c)
+    wins = []
+    for kind in ("all", "orig", "reply", "day"):
+        dens = _density(c, kind) if kind != "day" else 0
+        times = sorted(pts(p["created_at"]) for p in c["posts"].values() if p.get("_q") == kind)
+        for s, e in _open_windows(c, kind):
+            d = dens
+            if kind in ("all", "orig") and times:
+                # local density: posts in the stretch just above this open window (already covered)
+                look = max(dt.timedelta(days=1), e - s)
+                n = sum(1 for t in times if e <= t < e + look)
+                d = max(dens, n / look.total_seconds())
+            wins.append([kind, s, e, d * (e - s).total_seconds()])
+    # split the window with the most posts left until the batch is full
+    while len(wins) < a.max:
+        cand = [w for w in wins if w[0] in ("all", "orig") and (w[2] - w[1]).total_seconds() > 2 * 3600 and w[3] > PAGE]
+        if not cand: break
+        w = max(cand, key=lambda w: w[3]); wins.remove(w)
+        mid = w[1] + (w[2] - w[1]) / 2
+        wins += [[w[0], w[1], mid, w[3] / 2], [w[0], mid, w[2], w[3] / 2]]
+    wins.sort(key=lambda w: -w[3]); wins = wins[:a.max]
+    calls = [{"kind": k, "tool": "search_posts_all", "arguments": {
+        "query": QUERIES[k].format(h=c["handle"]), "start_time": iso(s), "end_time": iso(e),
+        "max_results": 10 if k == "day" else PAGE, "post.fields": FIELDS}} for k, s, e, _ in wins]
+    c["pending"] = calls
+    if calls: c["batches"].append({"t": iso(dt.datetime.now(UTC)), "n": len(calls)})
+    save_cache(a.out, c)
+    if a.calls: json.dump(calls, open(a.calls, "w"), indent=0)
+    est_left = sum(max(1, w[3] / PAGE) for w in wins)
+    print(json.dumps({"calls": len(calls), "file": a.calls, "done": not calls}) if a.calls else json.dumps(calls))
+
+def _fits(call, data):
+    # time only: X's is:reply also matches replies whose parent is gone (no referenced_tweets)
+    s, e = pts(call["arguments"]["start_time"]), pts(call["arguments"]["end_time"])
+    return all(s <= pts(p["created_at"]) < e for p in data)
+
+def collect_ingest(a):
+    """Ingest the results of the last batch. Pass the paths the tool returned, in call order
+    ('none' for a call that errored). A result whose posts don't fit its call is re-matched
+    to whichever pending call it does fit, so a slip in ordering can't corrupt coverage."""
+    c = load_cache(a.out); calls = c["pending"]
+    if len(a.files) != len(calls):
+        sys.exit(f"expected {len(calls)} result paths in call order, got {len(a.files)}")
+    res = [read_result(f) if f != "none" else None for f in a.files]
+    used = set(); pairs = []
+    datas = [[p for p in ((j or {}).get("data") or []) if isinstance(p, dict) and "id" in p and "created_at" in p] for j in res]
+    for i, (call, j) in enumerate(zip(calls, res)):
+        if j is None: continue
+        meta = j.get("meta") or {}
+        if _fits(call, datas[i]) and i not in used: pairs.append((call, datas[i], meta)); used.add(i); continue
+        for k, other in enumerate(calls):        # re-match a slipped result
+            if k not in used and datas[i] and _fits(other, datas[i]):
+                pairs.append((other, datas[i], meta)); used.add(k); break
+    ok = 0
+    for call, data, meta in pairs:
+        j_meta = lambda _c, _m=meta: _m
+        ok += 1; k = call["kind"]; s, e = call["arguments"]["start_time"], call["arguments"]["end_time"]
+        for p in data:
+            q = k if k in ("orig", "reply", "all") else ("reply" if is_reply(p) else "orig")
+            old = c["posts"].get(p["id"], {}).get("_q")
+            c["posts"][p["id"]] = dict(trim(p), _q=old if old in ("orig", "reply") and k == "day" else q)
+        if k == "day":
+            c["daychecks"][str(post_day({"created_at": s}, ZoneInfo(c["tz"])))] = len(data)
+            cov_s = s
+        elif not data or not (j_meta(call) or {}).get("next_token"):
+            cov_s = s                                   # empty page (or no token): window done
+        else:
+            # A page is always the newest posts of [oldest, end), but X often returns SHORT
+            # pages (5-20 posts) with more posts still below them, so a short page is not
+            # the end. Only an empty page closes a window.
+            # The next query for this window ends (exclusive) at the oldest post's second.
+            lo = min(pts(p["created_at"]) for p in data)
+            cov_s = iso(max(pts(s), lo))
+            if (pts(cov_s) - pts(s)).total_seconds() < 1: cov_s = s
+            # short page with only a small stretch left below it: call the window done
+            # (saves a confirm read per window; premature short pages show up on long spans)
+            elif len(data) < PAGE and (pts(cov_s) - pts(s)).total_seconds() < SHORT_TAIL: cov_s = s
+        c["covered"].setdefault(k, []).append([cov_s, e])
+        c["covered"][k] = [[iso(x), iso(y)] for x, y in _merge([_iv(v) for v in c["covered"][k]])]
+    c["reads"] += sum(1 for f in a.files if f != "none") + a.errors
+    c["pending"] = []
+    _maybe_daychecks(c); save_cache(a.out, c)
+    open_n = {k: len(_open_windows(c, k)) for k in c["targets"]}
+    print(json.dumps({"ingested": ok, "unmatched": len([j for j in res if j is not None]) - ok,
+                      "reads": c["reads"], "posts": len(c["posts"]), "open": open_n,
+                      "done": not any(open_n.values()) and not c.get("daychecks_pending")}))
+
+def build_stats_cache(a):
+    c = load_cache(a.cache); tz = ZoneInfo(c["tz"])
+    start, end = (dt.date.fromisoformat(x) for x in c["span"])
+    today = min(end, dt.datetime.now(tz).date())
+    allp = [p for p in c["posts"].values() if start <= post_day(p, tz) <= end]
+    elapsed = (end - start).days + 1
+    if c["strategy"] == "full":
+        a.raw = None
+        posts = allp; by_day = collections.Counter(post_day(p, tz) for p in posts)
+        topics, typ, rule, why = topics_and_type(posts)
+        n_posts = len(posts); imps = sum(metric(p, "impression_count") for p in posts)
+        best_pool = posts; extra = {}
+    else:
+        kind = lambda p: p.get("_q") if p.get("_q") in ("orig", "reply") else ("reply" if is_reply(p) else "orig")
+        orig = [p for p in allp if kind(p) == "orig"]
+        reps = [p for p in allp if kind(p) == "reply"]
+        done_r = _merge([_iv(x) for x in c["covered"].get("reply", [])])
+        sdays = sorted({post_day({"created_at": t[0]}, tz) for t in c["targets"].get("reply", [])
+                        if any(s <= pts(t[0]) and pts(t[1]) <= e for s, e in done_r)})
+        per_day = collections.Counter(post_day(p, tz) for p in reps)
+        imp_day = collections.Counter()
+        for p in reps: imp_day[post_day(p, tz)] += metric(p, "impression_count")
+        k = max(1, len(sdays))
+        mean_n = sum(per_day[d] for d in sdays) / k
+        mean_imp = sum(imp_day[d] for d in sdays) / k
+        sd = statistics.pstdev([per_day[d] for d in sdays]) if len(sdays) > 1 else 0
+        est_reps = round(mean_n * elapsed); est_rimp = round(mean_imp * elapsed)
+        n_posts = len(orig) + est_reps
+        imps = sum(metric(p, "impression_count") for p in orig) + est_rimp
+        by_day = collections.Counter(post_day(p, tz) for p in allp)
+        for key, n in c["daychecks"].items():
+            if n: by_day[dt.date.fromisoformat(key)] += n
+        rs = est_reps / max(1, n_posts)
+        topics, typ, rule, why = topics_and_type(orig, reply_share=rs)
+        best_pool = orig
+        extra = {"exact_originals": len(orig), "est_replies": est_reps, "reply_sample_days": len(sdays),
+                 "reply_per_day": round(mean_n, 1), "reply_per_day_sd": round(sd, 1),
+                 "est_reply_impressions": est_rimp,
+                 "orig_impressions": sum(metric(p, "impression_count") for p in orig)}
+    best_imp = max(best_pool, key=lambda p: metric(p, "impression_count"), default=None)
+    origs = [p for p in best_pool if not is_reply(p)]
+    best_like = max(origs or best_pool, key=lambda p: metric(p, "like_count"), default=None)
+    st = {"mode": c["strategy"], "handle": c["handle"], "year": c["year"], "elapsed_days": elapsed,
+          "span": c["span"], "impressions": imps, "posts": n_posts,
+          "active_days": {"active": len(by_day), "elapsed": elapsed, "share": len(by_day) / elapsed},
+          "streaks": daily_streaks(by_day, today), "reply_share": why["reply_share"],
+          "topics": topics, "user_type": typ, "user_type_rule": rule, "user_type_why": why,
+          "reads": c["reads"], **extra}
+    if c["batches"]:
+        st["minutes"] = round((pts(c["batches"][-1]["t"]) - pts(c["t0"])).total_seconds() / 60 + 1, 1)
+        st["batches"] = len(c["batches"])
+    if best_imp:
+        st["best_post"] = post_metrics(best_imp); st["best_post"]["date"] = str(post_day(best_imp, tz))
+    if best_like and best_imp and best_like["id"] != best_imp["id"]:
+        st["best_liked_post"] = post_metrics(best_like); st["best_liked_post"]["date"] = str(post_day(best_like, tz))
+    return st
+
+
 def main():
     a = parse_args(); os.makedirs(a.out, exist_ok=True)
+    if a.cmd == "probe": return collect_probe(a)
+    if a.cmd == "next": return collect_next(a)
+    if a.cmd == "ingest": return collect_ingest(a)
     if a.cmd == "plan":
         pl = plan(a); json.dump(pl, open(os.path.join(a.out, "plan.json"), "w"), indent=1)
         print(f"{len(pl['days'])} {'day windows' if a.mode=='full' else 'sample days'}, {pl['elapsed_days']} days elapsed -> {a.out}/plan.json")
@@ -597,7 +932,9 @@ def main():
             else:
                 print(d["date"], d["weekday"], d.get("start_time", ""), d.get("end_time", ""))
         return
-    if a.mode == "full":
+    if a.cache:
+        st = build_stats_cache(a)
+    elif a.mode == "full":
         st = build_stats_full(a)
     else:
         if not os.path.exists(os.path.join(a.out, "plan.json")):

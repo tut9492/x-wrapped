@@ -17,33 +17,46 @@ Goal: someone tags @bot on X with "show me my X wrapped" (Grok Bot forwards the 
 - Never redesign the card or generate a replacement image. The template in wrapped.py is fixed.
 - Never invent a number. Everything on the card is computed from the data you pulled, and anything estimated carries a "~". No follower or view "ranks": X gives no data for them.
 - Posting the card to X is a separate step. Only do it if the owner asks, through the normal create_posts draft card.
-- Limits: 30 X reads a minute and 1,000 a day. A sample run costs about 100-200 reads; a full run costs about 1 read per 25 posts plus 1 per empty day. Stay under 25 calls in any minute and never retry in a loop. If a call hits the per-minute limit, wait for the reset it names.
+- Limits: 30 X reads a minute and 1,000 a day, at most 25 posts per read. Cost is about posts/25 plus one confirm read per window: a light poster (~400 posts/year) is ~60 reads; a heavy poster on the tiered strategy is ~150. Never retry in a loop. If a call hits the per-minute limit, wait for the reset it names.
 
-## Steps
-1. Get the generator. `git clone https://github.com/tut9492/x-wrapped ~/x-wrapped` once (or `git -C ~/x-wrapped pull` if it exists). No git: fetch `https://raw.githubusercontent.com/tut9492/x-wrapped/main/wrapped.py`. It needs only python3 (Pillow optional, for the mesh background) and google-chrome or chromium. Work in `~/x-wrapped/runs/<handle>/` (not in a folder named dist, build or out).
-2. Profile: `get_users_by_username` with `user.fields=created_at,description,profile_image_url,public_metrics,verified,name,username`. Save the JSON response as `profile.json`.
-3. Pick a mode from the profile's post count (`public_metrics.tweet_count` is lifetime, so judge by the account's age): light poster (roughly under 1,500 posts this year, about 70 reads or fewer) -> **full mode**, exact numbers; heavy poster -> **sample mode** (default), about 100-200 reads. Full mode: add `--mode full` to `plan` and `build`; `plan` then writes one window per day, and you page each window to the end (see pagination). When unsure, use sample. Plan: `python3 wrapped.py plan <handle> --year 2026 --tz <owner tz, e.g. America/Toronto> --out runs/<handle>`. It writes `plan.json`: up to 48 one-day windows, spread over the year, with weekdays balanced. (New accounts: add `--start YYYY-MM-DD`.)
-4. Fetch each window with `search_posts_all`:
-   - `query`: `from:<handle>`, `start_time` / `end_time` from the plan, `max_results` 25 (the hard cap), `post.fields` = `created_at,public_metrics,text,referenced_tweets,entities,in_reply_to_user_id`.
-   - Save every result to a file (set write_to_file true on CallDynamicTool) so thousands of posts never enter your context. Copy the files into `runs/<handle>/raw/`. If a saved file is just a truncation note pointing to a full file, use the full file and drop the note (the builder skips non-JSON files).
-   - Pagination: if a page returns exactly 25 posts, call again with `pagination_token` = `meta.next_token` and the same window. A page with fewer than 25 is the end of that day even when a next_token is present (the follow-up comes back empty). In sample mode stop at 4 pages per day (a day that hits the cap counts as a lower bound). In full mode keep paging while a next_token exists until a page comes back empty.
-   - Independent windows can go in the same tool block, about 20 at a time, then check which came back (a rate-limit error comes back as an error, not a file). Re-run any window that failed. A day with truly zero posts returns `{"meta":{"result_count":0}}`, which is fine.
-   - X search has no engagement filter (min_likes / min_faves are ignored), so in sample mode the "best post" can only come from the sampled days. The card says so. Full mode uses every post, so the best post is the year's true leader by impressions.
-5. Build: `python3 wrapped.py build <handle> --raw runs/<handle>/raw --profile runs/<handle>/profile.json --year 2026 --tz <tz> --out runs/<handle>`. Add `--mode full` for exact counts. It writes `stats.json`, `card.html` and `<handle>-x-wrapped-2026.png` (1080x1620).
-6. Look at the PNG before sending it (text must not overlap or be cut off, avatar loaded, tiles readable on the gradient).
-7. Reply in chat with the PNG attached, plus a few short lines: the headline numbers. Sample mode: say they are estimates from N sampled days (about ±10% on posts, wider on impressions). Full mode: say they are exact counts. Offer, don't do: a caption for sharing, or a full exact count for a heavy poster (about 500 reads, a good half of the daily limit).
+## Steps (fast collector)
+The script plans every read; you just fire them in parallel and hand back the files. Do not plan windows yourself.
+
+1. Get the generator. `git clone https://github.com/tut9492/x-wrapped ~/x-wrapped` once (or `git -C ~/x-wrapped pull`). No git: fetch `https://raw.githubusercontent.com/tut9492/x-wrapped/main/wrapped.py` and `gradient.png`. Needs python3 (Pillow optional) and google-chrome or chromium. Work in `~/x-wrapped/runs/<handle>/` (not a folder named dist, build or out). Keep that folder: it is the per-handle **cache**.
+2. Probe (2 reads, same tool block): `get_users_by_username` with `user.fields=created_at,description,profile_image_url,public_metrics,verified,name,username` (save the JSON as `profile.json`), and `search_posts_all` with `query` `from:<handle>`, no time window, `max_results` 25, `post.fields` `created_at,public_metrics,text,referenced_tweets,in_reply_to_user_id,note_tweet` (write_to_file true). Then:
+   `python3 wrapped.py probe <handle> --profile runs/<handle>/profile.json --recent <that result file> --year 2026 --tz <owner tz> --out runs/<handle>`
+   It estimates the year's volume (max of lifetime rate and the recent page's rate) and picks the strategy: **full** (exact, every post) under about 5,000 posts/year, otherwise **tiered**. Override with `--strategy full|tiered` only if the owner asks.
+3. Loop until done:
+   - `python3 wrapped.py next <handle> --out runs/<handle> --calls runs/<handle>/calls.json` writes up to 28 calls.
+   - **Fire every call in that file in ONE tool block, in parallel** (`search_posts_all`, the exact `arguments` given, write_to_file true). Never one call per step.
+   - `python3 wrapped.py ingest <handle> <path1> <path2> ... --out runs/<handle>` with the result paths **exactly as the tool returned them, in call order**. Use `none` for a call that came back as an error (add `--errors N` for errors that still cost a read, e.g. invalid request). Do not pick files with `ls`: one result can create two files (a truncation note plus the full text); `ingest` follows the note itself.
+   - Repeat while `ingest` prints `"done": false`. Keep each block at or under 28 calls; if the minute's reads run out, wait for the reset the error names.
+4. Build: `python3 wrapped.py build <handle> --cache runs/<handle> --profile runs/<handle>/profile.json --out runs/<handle>`. Writes `stats.json`, `card.html` and `<handle>-x-wrapped-2026.png` (1080x1620). `stats.json` includes `reads`, `minutes` and the strategy.
+5. Look at the PNG before sending it (no overlap or cut-off text, avatar loaded).
+6. Reply in chat with the PNG plus a few short lines. Full: exact counts. Tiered: posts and impressions are estimates (~, replies sampled), streaks, best post, topics and type are exact. Offer, don't do: a caption, or an exact full count for a heavy poster (~1 read per 25 posts, often half the daily limit).
+
+Re-runs: run `probe` again with the same `--out`; only the stretch since the last run is fetched (plus day checks). Delete the folder to start over.
+
+### How the collector works (why it is fast)
+- **Big windows + parallel batches.** One window for the whole span, split in half by expected posts until there are 28 live windows; each batch is 28 parallel reads. Reads come to about posts/25, not one window per day.
+- **No next_token.** After each page, the window's end moves down to the oldest post returned (a page is always the newest posts of its window). X often returns **short pages (5-20 posts) that are not the end**, and every page carries a next_token, even an empty one. So a window closes only on an empty page, or on a short page with under 6 hours left below it. Results are matched to calls by time, so a misordered file cannot corrupt coverage.
+- **Tiered (heavy posters).** Originals and reposts exactly (`from:<handle> -is:reply`): best post, original impressions, topics and type. Replies (`is:reply`) are counted on two whole days a month and scaled up (stratified mean). Then one 10-result read on every day that had no original gives exact streaks (a day counts if any post exists).
+- **Cache.** `runs/<handle>/cache.json` keeps posts and covered intervals per query, so re-runs only read new days.
+- `get_users_posts` is not used: it is also capped at 25 per read and the timeline only reaches the ~3,200 newest posts. `until_id` cannot be combined with `start_time` (invalid request, still costs a read). Archive-wide counts do not exist (`get_posts_counts_recent` covers 7 days only).
+
+Legacy: `plan` / `build --raw` (sample and day-by-day full modes) still work but are slower and are no longer the recommended path.
 
 ## What each number is
 | Card item | How it is computed | Exact? |
 |---|---|---|
-| Impressions | sum of `impression_count` (full) or mean per sampled day × days elapsed (sample). Shown compact on the card (e.g. 9.0m). X may report 0 for very old posts | full: exact from returned fields; sample: ~ |
-| Posts | count of all posts in the span, including replies and reposts-as-posts (full), or the same estimate as above (sample) | full: exact; sample: ~ |
-| Longest streak | longest run of consecutive local-timezone days with at least one post, with start and end dates | full only |
-| Current streak | consecutive posting days ending today (0 if they have not posted today) | full only |
+| Impressions | sum of `impression_count` (full); tiered: exact originals + replies estimated from the sampled days; legacy sample: mean per sampled day × days elapsed. Shown compact on the card (e.g. 9.0m). X may report 0 for very old posts | full: exact from returned fields; sample: ~ |
+| Posts | count of all posts in the span, including replies and reposts (full); tiered: exact originals + estimated replies | full: exact; tiered/sample: ~ |
+| Longest streak | longest run of consecutive local-timezone days with at least one post, with start and end dates | full and tiered: exact |
+| Current streak | consecutive posting days ending today (0 if they have not posted today) | full and tiered: exact |
 | Days posted | sample mode only: share of sampled days with at least one post | ~ |
 | Topics | top 2 or 3 themes from fixed keyword/phrase lexicons (AI agents, NFTs & art, Trading). A theme is kept if it covers at least 2% of all posts or 7% of original posts. A lower theme is dropped when more than 70% of its posts already sit in a higher one. If a repeated product/brand token is in at least 40% of a theme's posts, its name is folded in (e.g. "AGNT & agents") | derived, reproducible |
 | Type | exactly one of Art, Founder, Educator, Reply Guy, Smart, Creator. First match wins (rules below) | derived, reproducible |
-| Best post | the post with the highest `impression_count` (snippet + impressions, likes, reposts, replies, quotes). If a different non-reply post leads in likes, the card says so and shows that post's likes and impressions | from all posts in full mode; from the sample otherwise |
+| Best post | the post with the highest `impression_count` (snippet + impressions, likes, reposts, replies, quotes). If a different non-reply post leads in likes, the card says so and shows that post's likes and impressions | full: all posts; tiered: all originals (a reply is almost never the top post); legacy sample: sampled days |
 | Followers | not shown on the card. `public_metrics.followers_count` is still in the profile if you need it in chat | exact |
 
 `stats.json` also holds reply share, the type rule that fired, per-theme shares, and the runner-up most-liked post. Quote those if the user asks how a label was chosen.
@@ -80,4 +93,4 @@ The generator lives at https://github.com/tut9492/x-wrapped. `git pull` before e
 - Pillow missing: the card falls back to a CSS gradient (same colours, slightly flatter).
 - Avatar fetch fails: the card falls back to an initial letter.
 - Fonts: the card prefers Geist, then Inter. Other fonts change widths slightly; check for overflow.
-- Account with under ~100 posts in the year: lower `--days` or fetch every day; the sample estimate is then close to exact.
+- Very light accounts are cheap on the full strategy (a few dozen reads); no special handling needed.
