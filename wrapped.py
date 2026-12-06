@@ -9,7 +9,9 @@ Fast path (recommended): probe -> next/ingest loop -> build --cache
   wrapped.py probe  HANDLE --profile PROFILE.json --recent RECENT_PAGE.txt --out DIR [--strategy auto|full|tiered]
   wrapped.py next   HANDLE --out DIR --calls DIR/calls.json      (up to 28 parallel search_posts_all calls)
   wrapped.py ingest HANDLE RESULT1 RESULT2 ... --out DIR         (paths in call order, 'none' for errors)
-  wrapped.py build  HANDLE --cache DIR --profile PROFILE.json --out DIR
+  wrapped.py build  HANDLE --cache DIR --profile PROFILE.json --out DIR [--ai DIR/ai.json]
+      Writes DIR/sample.json (a compact post sample). If DIR/ai.json is valid, topics
+      and type come from it; otherwise the lexicon rules below are the fallback.
 
 Legacy:
   wrapped.py plan  HANDLE [--year 2026] [--tz America/Toronto] [--days 48] [--start YYYY-MM-DD] [--end YYYY-MM-DD] --out DIR
@@ -24,13 +26,18 @@ Needs only python3 (stdlib + Pillow if present) and google-chrome / chromium for
 
 Topic and user-type rules
 -------------------------
-Topics are scored with fixed lexicons (a post may match more than one). A theme is kept if
-it covers at least 2% of all posts or 7% of original (non-reply) posts. The card shows
-the top 2 or 3 remaining themes, dropping a lower theme when more than 70% of its posts
-already sit in a higher-ranked theme. If a repeated product/brand token (see below) is
-in at least 40% of a theme's posts, its name is folded into that theme (e.g. "AGNT & agents").
+The running Grok Bot should read DIR/sample.json, pick 2-3 topic chips and one user
+type, and write DIR/ai.json (see SKILL.md). This file is the source of truth when it
+is present and valid. The lexicon rules below are only the fallback.
 
-User type is exactly one of: Art, Founder, Educator, Reply Guy, Smart, Creator.
+Fallback topics are scored with fixed lexicons (a post may match more than one). A
+theme is kept if it covers at least 2% of all posts or 7% of original (non-reply)
+posts. The card shows the top 2 or 3 remaining themes, dropping a lower theme when
+more than 70% of its posts already sit in a higher-ranked theme. If a repeated
+product/brand token (see below) is in at least 40% of a theme's posts, its name is
+folded into that theme (e.g. "AGNT & agents").
+
+Fallback user type is exactly one of: Art, Founder, Educator, Reply Guy, Smart, Creator.
 First match wins:
 
   1. Art         >= 25% of original posts match the art/NFT lexicon.
@@ -46,7 +53,7 @@ First match wins:
 A product/brand token is a non-generic word that appears in at least 6% of original
 posts, or a $ticker in at least 3%. Generic verbs, pronouns and social filler are excluded.
 """
-import argparse, base64, collections, datetime as dt, glob, html, io, json, math, os, re, shutil, statistics, subprocess, sys, urllib.request
+import argparse, base64, collections, datetime as dt, glob, hashlib, html, io, json, math, os, random, re, shutil, statistics, subprocess, sys, urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -87,6 +94,7 @@ def parse_args():
     ap.add_argument("--max", type=int, default=28, help="next: reads per parallel batch (<= 28)")
     ap.add_argument("--calls", help="next: write the batch of calls to this JSON file")
     ap.add_argument("--cache", help="build: per-handle cache dir made by probe/ingest")
+    ap.add_argument("--ai", help="build: topics/type JSON (default: OUT/ai.json); lexicon fallback if missing or invalid")
     ap.add_argument("--errors", type=int, default=0, help="ingest: calls that errored (still cost a read)")
     ap.add_argument("files", nargs="*", help="ingest: result files in the same order as the last batch")
     return ap.parse_args()
@@ -279,6 +287,129 @@ def topics_and_type(posts, reply_share=None):
         typ, rule = "Creator", "default"
     return topics, typ, rule, why
 
+AI_TYPES = ("Art", "Founder", "Educator", "Reply Guy", "Smart", "Creator")
+SAMPLE_TOP = 70
+SAMPLE_RANDOM = 10
+SAMPLE_TEXT_CAP = 1000
+
+def _sample_text(p):
+    t = re.sub(r"\s+", " ", full_text(p)).strip()
+    if len(t) > SAMPLE_TEXT_CAP:
+        t = t[: SAMPLE_TEXT_CAP - 1].rstrip() + "…"
+    return t
+
+def _sample_entry(p):
+    e = post_metrics(p)
+    e["text"] = _sample_text(p)
+    e.pop("id", None)
+    return e
+
+def make_ai_sample(posts, st):
+    """Compact sample for the bot: ~60-80 top originals by impressions plus a few random ones."""
+    handle = st["handle"]
+    year = st["year"]
+    orig = [p for p in posts if not is_reply(p)]
+    replies = [p for p in posts if is_reply(p)]
+    orig_sorted = sorted(orig, key=lambda p: (-metric(p, "impression_count"), p.get("id") or "", p.get("created_at") or ""))
+    top = orig_sorted[: min(SAMPLE_TOP, len(orig_sorted))]
+    top_ids = {p.get("id") for p in top if p.get("id")}
+    # leftover originals first, then replies, so the random slice stays mostly original
+    pool = [p for p in orig_sorted[len(top):] + replies if (p.get("id") not in top_ids if p.get("id") else True)]
+    seed = int(hashlib.sha256(f"{handle.lower()}:{year}".encode()).hexdigest(), 16) % (2**32)
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    extra = pool[:SAMPLE_RANDOM]
+    chosen = (top + extra)[:80]
+    n_orig = len(orig)
+    reply_share = st.get("reply_share")
+    if reply_share is None:
+        reply_share = (st.get("user_type_why") or {}).get("reply_share")
+    sample = {
+        "handle": handle,
+        "year": year,
+        "mode": st.get("mode"),
+        "span": st.get("span"),
+        "posts": st.get("posts"),
+        "impressions": st.get("impressions") if not isinstance(st.get("impressions"), dict) else st["impressions"].get("estimate"),
+        "reply_share": reply_share,
+        "original_posts": n_orig,
+        "active_days": (st.get("active_days") or {}).get("active") or (st.get("active_days") or {}).get("sampled_active"),
+        "allowed_types": list(AI_TYPES),
+        "sample_size": len(chosen),
+        "note": "Read this sample and write ai.json with 2-3 topic chips and one user_type. See SKILL.md. No extra X reads.",
+        "posts_sample": [_sample_entry(p) for p in chosen],
+    }
+    return sample
+
+def write_ai_sample(out_dir, posts, st):
+    path = os.path.join(out_dir, "sample.json")
+    json.dump(make_ai_sample(posts or [], st), open(path, "w"), indent=1, ensure_ascii=False)
+    return path
+
+def load_ai(path):
+    """Return (topic_names, user_type) or None if missing or invalid."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        j = json.load(open(path))
+    except Exception:
+        return None
+    if not isinstance(j, dict):
+        return None
+    typ = j.get("user_type") or j.get("type")
+    if typ not in AI_TYPES:
+        return None
+    raw = j.get("topics")
+    if not isinstance(raw, list):
+        return None
+    names = []
+    for t in raw:
+        if isinstance(t, str):
+            name = t.strip()
+        elif isinstance(t, dict) and t.get("name"):
+            name = str(t["name"]).strip()
+        else:
+            return None
+        if not name or len(name) > 40:
+            return None
+        words = re.findall(r"[A-Za-z0-9$]+", name)
+        if not (1 <= len(words) <= 3):
+            return None
+        names.append(name)
+    if not (2 <= len(names) <= 3):
+        return None
+    return names, typ
+
+def find_ai(a):
+    paths = []
+    if getattr(a, "ai", None):
+        paths.append(a.ai)
+    paths.append(os.path.join(a.out, "ai.json"))
+    if getattr(a, "cache", None):
+        paths.append(os.path.join(a.cache, "ai.json"))
+    seen = set()
+    for path in paths:
+        path = os.path.abspath(path)
+        if path in seen:
+            continue
+        seen.add(path)
+        ai = load_ai(path)
+        if ai:
+            return ai, path
+    return None, paths[0] if paths else None
+
+def apply_ai(st, names, typ, path=None):
+    st["lexicon_topics"] = st.get("topics")
+    st["lexicon_user_type"] = st.get("user_type")
+    st["lexicon_user_type_rule"] = st.get("user_type_rule")
+    st["topics"] = [{"name": n} for n in names]
+    st["user_type"] = typ
+    st["user_type_rule"] = "AI pick from sample.json"
+    st["topics_source"] = "ai"
+    if path:
+        st["ai_path"] = path
+    return st
+
 def daily_streaks(by_day, today):
     best_run = run = 0
     run_start = best_start = best_end = None
@@ -344,6 +475,7 @@ def build_stats(a):
     if best_like and best_imp and best_like["id"] != best_imp["id"]:
         st["best_liked_post"] = post_metrics(best_like)
         st["best_liked_post"]["date"] = str(post_day(best_like, tz))
+    st["_sample_posts"] = allp
     return st
 
 def build_stats_full(a):
@@ -372,6 +504,7 @@ def build_stats_full(a):
     if best_like and best_imp and best_like["id"] != best_imp["id"]:
         st["best_liked_post"] = post_metrics(best_like)
         st["best_liked_post"]["date"] = str(post_day(best_like, tz))
+    st["_sample_posts"] = posts
     return st
 
 def avatar_data(url):
@@ -915,6 +1048,7 @@ def build_stats_cache(a):
         st["best_post"] = post_metrics(best_imp); st["best_post"]["date"] = str(post_day(best_imp, tz))
     if best_like and best_imp and best_like["id"] != best_imp["id"]:
         st["best_liked_post"] = post_metrics(best_like); st["best_liked_post"]["date"] = str(post_day(best_like, tz))
+    st["_sample_posts"] = allp
     return st
 
 
@@ -940,12 +1074,19 @@ def main():
         if not os.path.exists(os.path.join(a.out, "plan.json")):
             json.dump(plan(a), open(os.path.join(a.out, "plan.json"), "w"), indent=1)
         st = build_stats(a)
+    sample_posts = st.pop("_sample_posts", [])
+    write_ai_sample(a.out, sample_posts, st)
+    ai, ai_path = find_ai(a)
+    if ai:
+        apply_ai(st, ai[0], ai[1], ai_path)
+    else:
+        st["topics_source"] = "lexicon"
     json.dump(st, open(os.path.join(a.out, "stats.json"), "w"), indent=1, default=str)
     if not a.profile:
         sys.exit("build needs --profile")
     prof = json.load(open(a.profile)); png = render(a, st, prof)
     keys = ("mode", "posts", "impressions", "streaks", "topics", "user_type", "user_type_rule",
-            "best_post", "best_liked_post", "reply_share")
+            "topics_source", "best_post", "best_liked_post", "reply_share")
     print(json.dumps({k: st[k] for k in keys if k in st}, indent=1, default=str)); print(png)
 
 if __name__ == "__main__":

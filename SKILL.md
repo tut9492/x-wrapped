@@ -31,16 +31,19 @@ The script plans every read; you just fire them in parallel and hand back the fi
    - **Fire every call in that file in ONE tool block, in parallel** (`search_posts_all`, the exact `arguments` given, write_to_file true). Never one call per step.
    - `python3 wrapped.py ingest <handle> <path1> <path2> ... --out runs/<handle>` with the result paths **exactly as the tool returned them, in call order**. Use `none` for a call that came back as an error (add `--errors N` for errors that still cost a read, e.g. invalid request). Do not pick files with `ls`: one result can create two files (a truncation note plus the full text); `ingest` follows the note itself.
    - Repeat while `ingest` prints `"done": false`. Keep each block at or under 28 calls; if the minute's reads run out, wait for the reset the error names.
-4. Build: `python3 wrapped.py build <handle> --cache runs/<handle> --profile runs/<handle>/profile.json --out runs/<handle>`. Writes `stats.json`, `card.html` and `<handle>-x-wrapped-2026.png` (1080x1620). `stats.json` includes `reads`, `minutes` and the strategy.
-5. Look at the PNG before sending it (no overlap or cut-off text, avatar loaded).
-6. Reply in chat with the PNG plus a few short lines. Full: exact counts. Tiered: posts and impressions are estimates (~, replies sampled), streaks, best post, topics and type are exact. Offer, don't do: a caption, or an exact full count for a heavy poster (~1 read per 25 posts, often half the daily limit).
+4. Build: `python3 wrapped.py build <handle> --cache runs/<handle> --profile runs/<handle>/profile.json --out runs/<handle>`. Writes `stats.json`, `sample.json`, `card.html` and `<handle>-x-wrapped-2026.png` (1080x1620). `stats.json` includes `reads`, `minutes` and the strategy. `sample.json` is a compact sample of about 60–80 top original posts by impressions plus a few random ones, with text, metrics, reply share and posting stats. This step uses no new X reads.
+5. Pick topics and type yourself from that sample (no extra X reads). Open `runs/<handle>/sample.json`, follow **How to pick topics and type** below, and write `runs/<handle>/ai.json` as:
+   `{"topics": ["Chip One", "Chip Two"], "user_type": "Founder"}`
+   (`topics` is 2 or 3 chips; `user_type` is exactly one allowed type). Then re-run the same `build` command so the card uses your picks. If `ai.json` is missing or invalid, the card keeps the old lexicon fallback (often a poor fit outside crypto/NFTs). `stats.json` records `topics_source` as `ai` or `lexicon`.
+6. Look at the PNG before sending it (no overlap or cut-off text, avatar loaded).
+7. Reply in chat with the PNG plus a few short lines. Full: exact counts. Tiered: posts and impressions are estimates (~, replies sampled), streaks and best post are exact; topics and type are your picks (or the lexicon fallback). Offer, don't do: a caption, or an exact full count for a heavy poster (~1 read per 25 posts, often half the daily limit).
 
 Re-runs: run `probe` again with the same `--out`; only the stretch since the last run is fetched (plus day checks). Delete the folder to start over.
 
 ### How the collector works (why it is fast)
 - **Big windows + parallel batches.** One window for the whole span, split in half by expected posts until there are 28 live windows; each batch is 28 parallel reads. Reads come to about posts/25, not one window per day.
 - **No next_token.** After each page, the window's end moves down to the oldest post returned (a page is always the newest posts of its window). X often returns **short pages (5-20 posts) that are not the end**, and every page carries a next_token, even an empty one. So a window closes only on an empty page, or on a short page with under 6 hours left below it. Results are matched to calls by time, so a misordered file cannot corrupt coverage.
-- **Tiered (heavy posters).** Originals and reposts exactly (`from:<handle> -is:reply`): best post, original impressions, topics and type. Replies (`is:reply`) are counted on two whole days a month and scaled up (stratified mean). Then one 10-result read on every day that had no original gives exact streaks (a day counts if any post exists).
+- **Tiered (heavy posters).** Originals and reposts exactly (`from:<handle> -is:reply`): best post and original impressions. Replies (`is:reply`) are counted on two whole days a month and scaled up (stratified mean). Then one 10-result read on every day that had no original gives exact streaks (a day counts if any post exists). Topics and type are chosen from a sample of those originals after the reads are done (see below).
 - **Cache.** `runs/<handle>/cache.json` keeps posts and covered intervals per query, so re-runs only read new days.
 - `get_users_posts` is not used: it is also capped at 25 per read and the timeline only reaches the ~3,200 newest posts. `until_id` cannot be combined with `start_time` (invalid request, still costs a read). Archive-wide counts do not exist (`get_posts_counts_recent` covers 7 days only).
 
@@ -54,15 +57,39 @@ Legacy: `plan` / `build --raw` (sample and day-by-day full modes) still work but
 | Longest streak | longest run of consecutive local-timezone days with at least one post, with start and end dates | full and tiered: exact |
 | Current streak | consecutive posting days ending today (0 if they have not posted today) | full and tiered: exact |
 | Days posted | sample mode only: share of sampled days with at least one post | ~ |
-| Topics | top 2 or 3 themes from fixed keyword/phrase lexicons (AI agents, NFTs & art, Trading). A theme is kept if it covers at least 2% of all posts or 7% of original posts. A lower theme is dropped when more than 70% of its posts already sit in a higher one. If a repeated product/brand token is in at least 40% of a theme's posts, its name is folded in (e.g. "AGNT & agents") | derived, reproducible |
-| Type | exactly one of Art, Founder, Educator, Reply Guy, Smart, Creator. First match wins (rules below) | derived, reproducible |
+| Topics | 2 or 3 short chips you pick after reading `sample.json` (1–3 words, title case, specific to this person). If `ai.json` is missing or invalid, the script falls back to fixed keyword lexicons (AI agents, NFTs & art, Trading) | derived (your pick, or lexicon fallback) |
+| Type | exactly one of Art, Founder, Educator, Reply Guy, Smart, Creator, picked from the sample and the guidance below. Lexicon fallback if `ai.json` is missing or invalid | derived (your pick, or lexicon fallback) |
 | Best post | the post with the highest `impression_count` (snippet + impressions, likes, reposts, replies, quotes). If a different non-reply post leads in likes, the card says so and shows that post's likes and impressions | full: all posts; tiered: all originals (a reply is almost never the top post); legacy sample: sampled days |
 | Followers | not shown on the card. `public_metrics.followers_count` is still in the profile if you need it in chat | exact |
 
-`stats.json` also holds reply share, the type rule that fired, per-theme shares, and the runner-up most-liked post. Quote those if the user asks how a label was chosen.
+`stats.json` also holds reply share, `topics_source` (`ai` or `lexicon`), the type rule that fired (or "AI pick from sample.json"), per-theme lexicon shares, and the runner-up most-liked post. Quote those if the user asks how a label was chosen.
 
-## User type rules (first match wins)
-These are implemented in `wrapped.py` (`topics_and_type`). Percentages are of original (non-reply) posts unless noted.
+## How to pick topics and type
+Do this by reading `sample.json` yourself. Do not fetch more posts and do not call X again. The sample is already biased toward high-impression originals, with a few random posts mixed in so you see the wider range. Reply share and posting totals are in the file.
+
+**Topics.** Pick 2 or 3 chips that name what this person actually posted about this year.
+- 1–3 words each, Title Case (keep product spellings: AGNT, NFTs, AI).
+- Be specific to them, not generic. Name a product or brand when it is central (e.g. "AGNT & Agents").
+- Prefer concrete themes ("Startups", "Philosophy", "NFTs & Art") over vague ones ("Thoughts", "Updates", "Random").
+- Do not default to the crypto/NFT lexicon unless it genuinely fits the sample. A philosophy or startup account should not come out "Trading" or "AI Agents" just because a few posts used those words.
+
+**Type.** Pick exactly one of: Art, Founder, Educator, Reply Guy, Smart, Creator. Use this guidance, in this order — a stronger identity wins even when they also reply a lot:
+
+1. **Art** — originals are clearly about making or showing art, NFTs, or visual work as the main identity, not just occasional mentions.
+2. **Founder** — they repeatedly talk about building, shipping, or running a product, company, or project, especially if a named product or brand shows up often. A heavy-reply founder is still Founder.
+3. **Educator** — a large share of originals are long-form teaching: explainers, guides, how-tos, or threads that teach.
+4. **Reply Guy** — reply share is at least 65% **and** there is no stronger identity (Art, Founder, or Educator) that fits.
+5. **Smart** — originals are mostly markets, trading, charts, or investing, and the types above do not fit.
+6. **Creator** — everyone else: essays, culture, general posting, or audience-building without a tighter label.
+
+Write only this shape (2 or 3 chips, one type):
+
+```json
+{"topics": ["AGNT & Agents", "NFTs & Art", "Trading"], "user_type": "Founder"}
+```
+
+### Lexicon fallback (only if ai.json is missing or invalid)
+These are implemented in `wrapped.py` (`topics_and_type`). Percentages are of original (non-reply) posts unless noted. First match wins:
 
 1. **Art** — ≥ 25% match the art/NFT lexicon (nft, 1/1, artwork, artist, art, pfp, mint, collection, gallery, and similar).
 2. **Founder** — ≥ 10% match the shipping/company lexicon (building, built, shipped, launch/launched, our product/app/users/team, startup, founder, PMF, and similar) **and** a repeated product/brand token is present in ≥ 6% of original posts (or a $ticker in ≥ 3%); **or** the shipping lexicon alone is ≥ 18%. A brand token is a non-generic word (URLs stripped) that clears that bar.
